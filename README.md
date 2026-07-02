@@ -504,12 +504,12 @@ Configure app secrets in Streamlit Cloud's Advanced settings. For local dashboar
 
 ```toml
 APP_PASSWORD = "<dashboard-password>"
-GDRIVE_FOLDER_ID = "159xM64Uuiat-NEA8sFmkRNdj7nCGlIrr"
+GDRIVE_FOLDER_ID = "<google-drive-folder-id>"
 GDRIVE_REPORT_FILE_NAME = "Inventory_Cover_Report_latest.xlsx"
 
 [gdrive_service_account]
 type = "service_account"
-project_id = "<project-id>"
+project_id = "<google-cloud-project-id>"
 private_key_id = "<private-key-id>"
 private_key = "-----BEGIN PRIVATE KEY-----\n<private-key>\n-----END PRIVATE KEY-----\n"
 client_email = "<service-account-email>"
@@ -517,7 +517,7 @@ client_id = "<client-id>"
 auth_uri = "https://accounts.google.com/o/oauth2/auth"
 token_uri = "https://oauth2.googleapis.com/token"
 auth_provider_x509_cert_url = "https://www.googleapis.com/oauth2/v1/certs"
-client_x509_cert_url = "<client-cert-url>"
+client_x509_cert_url = "https://www.googleapis.com/robot/v1/metadata/x509/<service-account-email>"
 ```
 
 The dashboard is password-protected and read-only. It downloads `Inventory_Cover_Report_latest.xlsx` from Google Drive, reads the workbook in memory, shows Drive modified time and file metadata, renders KPIs, risk buckets, priority rows, filters, charts, no-sales rows, audit fields when available, and provides an Excel download of the official workbook.
