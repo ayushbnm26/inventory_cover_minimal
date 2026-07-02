@@ -184,7 +184,10 @@ def write_backend_workbook(
             [calculation_audit_row(product, run_id, config) for product in products],
             "InventoryCoverCalculationAuditTable",
         )
-        _format_long_text_columns(audit_ws, ("DRR Formula", "Cover Formula Used", "Bucket Formula Used", "Warnings"))
+        _format_long_text_columns(
+            audit_ws,
+            ("DRR Formula", "DOH Formula Used", "DOC Formula Used", "Gap Formula Used", "Bucket Formula Used", "Warnings"),
+        )
 
         guide_ws = wb.create_sheet("Formula_Guide")
         _write_plain_sheet(guide_ws, FORMULA_GUIDE_HEADERS, guide_rows, "InventoryCoverBackendFormulaGuideTable")
@@ -305,48 +308,30 @@ def _a1_formula_for(
         return "+".join(nref(column) for column in columns)
 
     formulas = {
-        "Sales Days": (
-            f'=IFERROR(IF(AND({ref("Sales Period Start")}<>"",{ref("Sales Period End")}<>""),'
-            f'MIN({window_days},{ref("Sales Period End")}-{ref("Sales Period Start")}+1),'
-            f'IF({nref("Sales Units")}>0,{window_days},0)),0)'
-        ),
-        "Daily Run Rate": (
+        "Daily Run Rate (DRR)": (
             f'=IFERROR(IF({ref("Sales Days")}>0,{nref("Sales Units")}/{ref("Sales Days")},0),0)'
         ),
         "Target DOH": (
             f'=IF({nref("Aligned DOH Target")}>0,{ref("Aligned DOH Target")},{_num(default_target)})'
         ),
-        "Current Stock DOH": _a1_doh(ref("Daily Run Rate"), total(("Sellable On Hand Units",))),
-        "Stock + Amazon Transit DOH": _a1_doh(
-            ref("Daily Run Rate"),
+        "DOH": _a1_doh(
+            ref("Daily Run Rate (DRR)"),
             total(("Sellable On Hand Units", "Amazon In-Transit Units")),
         ),
-        "Stock + Own Transit DOH": _a1_doh(
-            ref("Daily Run Rate"),
-            total(("Sellable On Hand Units", "Own In-Transit Units")),
-        ),
-        "Total Transit DOH": _a1_doh(
-            ref("Daily Run Rate"),
-            total(("Sellable On Hand Units", "Amazon In-Transit Units", "Own In-Transit Units")),
-        ),
-        "DOC Including Open PO": _a1_doh(
-            ref("Daily Run Rate"),
-            total(("Sellable On Hand Units", "Open PO Quantity", "Own In-Transit Units")),
-        ),
-        "Total Supply Cover DOH": _a1_doh(
-            ref("Daily Run Rate"),
-            total(("Sellable On Hand Units", "Open PO Quantity", "Amazon In-Transit Units", "Own In-Transit Units")),
+        "DOC": _a1_doh(
+            ref("Daily Run Rate (DRR)"),
+            total(("Sellable On Hand Units", "Amazon In-Transit Units", "Own In-Transit Units", "Open PO Quantity")),
         ),
         "Gap to Target Units": (
-            f'=IFERROR(MAX({ref("Target DOH")}*{ref("Daily Run Rate")}-'
+            f'=IFERROR(MAX({ref("Target DOH")}*{ref("Daily Run Rate (DRR)")}-'
             f'({total(("Sellable On Hand Units", "Amazon In-Transit Units", "Own In-Transit Units", "Open PO Quantity"))}),0),0)'
         ),
         "Cover Bucket": (
-            f'=IF({ref("Total Supply Cover DOH")}="No Sales","No Sales",'
-            f'IF({ref("Total Supply Cover DOH")}<5,"Critical",'
-            f'IF({ref("Total Supply Cover DOH")}<15,"High Risk",'
-            f'IF({ref("Total Supply Cover DOH")}<25,"Watch",'
-            f'IF({ref("Total Supply Cover DOH")}<=30,"Near Target","Healthy")))))'
+            f'=IF({ref("DOC")}="No Sales","No Sales",'
+            f'IF({ref("DOC")}<5,"Critical",'
+            f'IF({ref("DOC")}<15,"High Risk",'
+            f'IF({ref("DOC")}<25,"Watch",'
+            f'IF({ref("DOC")}<=30,"Near Target","Healthy")))))'
         ),
         "Cover Alert": (
             f'=IF({ref("Cover Bucket")}="No Sales","No sales in selected period",'
@@ -658,7 +643,7 @@ def build_formula_guide_rows(
         ["Sources", "Report dates from Sales",
          f"Sales period: {period('Sales')}.",
          "Parsed from Viewing Range Start / Viewing Range End in Sales_Master.",
-         "Defines the sales window used for the Daily Run Rate."],
+         "Defines the sales window used for the Daily Run Rate (DRR)."],
         ["Sources", "Report dates from Inventory",
          f"Inventory period: {period('Inventory')}.",
          "Parsed from Viewing Range End / Report Updated Date in Inventory_Master.",
@@ -687,50 +672,34 @@ def build_formula_guide_rows(
         ["Policy", "Visible values and formula audit",
          "Inventory_Cover_Report contains Excel formulas with cached results; hidden Formula_Audit repeats the formula view.",
          "This prevents blank-looking formula cells in previewers or Excel sessions that have not recalculated the file yet.",
-         "The team can read the report immediately and inspect formulas directly in the main sheet."],
+         "Sales Days is written as a computed value from source metadata; formula cells use visible report inputs."],
         ["Formula", "Sales Days",
-         F.sales_days_formula(window),
-         f"Sales Days = MIN({window}, period end - start + 1). If period is missing but sales exist, {window} is used.",
+         "Computed by the engine from the latest Sales source period.",
+         f"Sales Days = MIN({window}, sales period length). If period is missing but sales exist, {window} is used.",
          "Caps the run-rate window so monthly data does not overstate daily demand."],
-        ["Formula", "Daily Run Rate",
+        ["Formula", "Daily Run Rate (DRR)",
          F.daily_run_rate_formula(),
-         "Daily Run Rate = Sales Units / Sales Days, divide-by-zero safe.",
+         "Daily Run Rate (DRR) = Sales Units / Sales Days, divide-by-zero safe.",
          "Average units sold per day in the latest window."],
-        ["Formula", "Current Stock DOH",
-         F.current_stock_doh_formula(),
-         "Sellable On Hand Units / Daily Run Rate; 'No Sales' when DRR is zero.",
-         "Days of cover from on-hand stock alone."],
-        ["Formula", "Stock + Amazon Transit DOH",
-         F.stock_amazon_doh_formula(),
-         "(On Hand + Amazon In-Transit) / Daily Run Rate.",
-         "Cover including stock Amazon is already moving."],
-        ["Formula", "Stock + Own Transit DOH",
-         F.stock_own_doh_formula(),
-         "(On Hand + Own In-Transit) / Daily Run Rate.",
-         "Cover including your own dispatched stock."],
-        ["Formula", "Total Transit DOH",
-         F.total_transit_doh_formula(),
-         "(On Hand + Amazon In-Transit + Own In-Transit) / Daily Run Rate.",
-         "Cover including all in-transit stock."],
-        ["Formula", "DOC Including Open PO",
-         F.doc_including_open_po_formula(),
-         "(On Hand + Open PO + Own In-Transit) / Daily Run Rate.",
-         "Cover counting confirmed open purchase orders."],
-        ["Formula", "Total Supply Cover DOH",
-         F.total_supply_cover_doh_formula(),
-         "(On Hand + Open PO + Amazon In-Transit + Own In-Transit) / Daily Run Rate.",
-         "Full supply cover; drives the Cover Bucket."],
+        ["Formula", "DOH",
+         F.doh_formula(),
+         "(Sellable On Hand Units + Amazon In-Transit Units) / Daily Run Rate (DRR).",
+         "Days of cover from sellable Amazon-side supply."],
+        ["Formula", "DOC",
+         F.doc_formula(),
+         "(Sellable On Hand Units + Amazon In-Transit Units + Own In-Transit Units + Open PO Quantity) / Daily Run Rate (DRR).",
+         "Full cover metric used for prioritisation and bucket assignment."],
         ["Formula", "Target DOH",
          F.target_doh_formula(default_target),
          f"Aligned DOH Target if available, else default {default_target:g}.",
          "Desired days of cover per product."],
         ["Formula", "Gap to Target Units",
          F.gap_to_target_units_formula(),
-         "MAX(Target DOH * DRR - total supply units, 0).",
+         "MAX(Target DOH * DRR - full supply units, 0).",
          "Units still needed to reach the target cover."],
         ["Thresholds", "Cover Bucket thresholds",
          "<5 Critical; 5-15 High Risk; 15-25 Watch; 25-30 Near Target; >30 Healthy.",
-         "Boundaries: <5, >=5 & <15, >=15 & <25, >=25 & <=30, >30. Based on Total Supply Cover DOH.",
+         "Boundaries: <5, >=5 & <15, >=15 & <25, >=25 & <=30, >30. Based on DOC.",
          "Single clear bucket per product for prioritisation."],
         ["Thresholds", "Cover Alert meanings",
          "Critical=Immediate action; High Risk=Urgent replenishment; Watch=Plan replenishment; "
@@ -738,7 +707,7 @@ def build_formula_guide_rows(
          "Derived from the Cover Bucket.",
          "Plain-language next step for each product."],
         ["Handling", "No Sales handling",
-         "When DRR is zero, DOH columns show 'No Sales' and bucket is 'No Sales'.",
+         "When DRR is zero, DOH and DOC show 'No Sales' and bucket is 'No Sales'.",
          "Prevents divide-by-zero and misleading infinite cover.",
          "Surfaces products with stock but no recent sales."],
         ["Handling", "Backend audit flags",

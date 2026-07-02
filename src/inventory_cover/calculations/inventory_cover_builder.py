@@ -33,10 +33,10 @@ def compute_sales_days(product: ProductCoverRow, window_days: int) -> int:
     return 0
 
 
-def classify_bucket(total_supply_cover: Any) -> str:
-    if not isinstance(total_supply_cover, (int, float)):
+def classify_bucket(doc: Any) -> str:
+    if not isinstance(doc, (int, float)):
         return NO_SALES_LABEL
-    value = float(total_supply_cover)
+    value = float(doc)
     if value < 5:
         return "Critical"
     if value < 15:
@@ -67,17 +67,19 @@ def compute_product(product: ProductCoverRow, config: Any) -> None:
     def doh(numerator: float) -> Any:
         return (numerator / drr) if drr > 0 else NO_SALES_LABEL
 
+    product.doh = doh(on_hand + amz)
+    product.doc = doh(on_hand + amz + own + po)
     product.current_stock_doh = doh(on_hand)
-    product.stock_amazon_doh = doh(on_hand + amz)
+    product.stock_amazon_doh = product.doh
     product.stock_own_doh = doh(on_hand + own)
     product.total_transit_doh = doh(on_hand + amz + own)
     product.doc_including_open_po = doh(on_hand + po + own)
-    product.total_supply_cover_doh = doh(on_hand + po + amz + own)
+    product.total_supply_cover_doh = product.doc
 
     product.total_supply_units = on_hand + amz + own + po
     product.gap_to_target_units = max(product.target_doh * drr - product.total_supply_units, 0.0)
 
-    product.cover_bucket = classify_bucket(product.total_supply_cover_doh)
+    product.cover_bucket = classify_bucket(product.doc)
     product.cover_alert = COVER_ALERTS.get(product.cover_bucket, NO_SALES_ALERT)
 
     product.data_quality_flag = _data_quality_flag(product)
@@ -127,8 +129,11 @@ def calculation_audit_row(product: ProductCoverRow, run_id: str, config: Any) ->
         product.own_transit_units,
         product.open_po_units,
         product.target_doh,
+        product.on_hand_units + product.amazon_transit_units,
         product.total_supply_units,
-        F.total_supply_cover_doh_formula(),
+        F.doh_formula(),
+        F.doc_formula(),
+        F.gap_to_target_units_formula(),
         F.cover_bucket_formula(),
         "; ".join(product.calculation_warning_notes),
     ]

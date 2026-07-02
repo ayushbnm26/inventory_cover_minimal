@@ -59,13 +59,27 @@ def test_priority_action_table_handles_missing_bucket_column() -> None:
         pd.DataFrame(
             {
                 "ASIN": ["A1"],
-                "Total Supply Cover DOH": [5],
+                "DOC": [5],
                 "Gap to Target Units": [10],
             }
         )
     )
 
     assert list(priority["ASIN"]) == ["A1"]
+
+
+def test_priority_action_table_falls_back_to_legacy_cover_when_doc_absent() -> None:
+    priority = priority_action_dataframe(
+        pd.DataFrame(
+            {
+                "ASIN": ["A2", "A1"],
+                "Total Supply Cover DOH": [10, 5],
+                "Gap to Target Units": [10, 10],
+            }
+        )
+    )
+
+    assert list(priority["ASIN"]) == ["A1", "A2"]
 
 
 def _workbook_bytes() -> bytes:
@@ -80,14 +94,13 @@ def _workbook_bytes() -> bytes:
             "ASIN",
             "Model Number / SKU",
             "Product Title",
-            "Daily Run Rate",
+            "Daily Run Rate (DRR)",
             "Sales Units",
             "Sellable On Hand Units",
             "Amazon In-Transit Units",
             "Own In-Transit Units",
             "Open PO Quantity",
-            "Total Supply Cover DOH",
-            "DOC Including Open PO",
+            "DOC",
             "Gap to Target Units",
             "Target DOH",
             "Cover Bucket",
@@ -95,9 +108,9 @@ def _workbook_bytes() -> bytes:
             "Remarks",
         ]
     )
-    ws.append(["A3", "SKU-A3", "No Sales", 0, 0, 100, 0, 0, 0, "No Sales", "No Sales", 0, 30, "No Sales", "No sales", ""])
-    ws.append(["A2", "SKU-A2", "Risk Two", 2, 60, 20, 0, 0, 0, 10, 10, 50, 30, "High Risk", "Urgent", ""])
-    ws.append(["A1", "SKU-A1", "Risk One", 5, 150, 10, 0, 0, 0, 2, 2, 100, 30, "Critical", "Immediate", ""])
+    ws.append(["A3", "SKU-A3", "No Sales", 0, 0, 100, 0, 0, 0, "No Sales", 0, 30, "No Sales", "No sales", ""])
+    ws.append(["A2", "SKU-A2", "Risk Two", 2, 60, 20, 0, 0, 0, 10, 50, 30, "High Risk", "Urgent", ""])
+    ws.append(["A1", "SKU-A1", "Risk One", 5, 150, 10, 0, 0, 0, 2, 100, 30, "Critical", "Immediate", ""])
     buffer = BytesIO()
     wb.save(buffer)
     return buffer.getvalue()

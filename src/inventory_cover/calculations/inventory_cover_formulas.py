@@ -5,7 +5,7 @@ team workbook cells. They use Excel structured table references (``[@[Column]]``
 so the formulas survive column reordering and remain readable for the team.
 
 Every formula is divide-by-zero safe and returns the ``"No Sales"`` sentinel
-where the Daily Run Rate is zero, so the workbook never shows ``#DIV/0!``,
+where the Daily Run Rate (DRR) is zero, so the workbook never shows ``#DIV/0!``,
 ``#VALUE!`` or ``#N/A``.
 """
 
@@ -41,51 +41,35 @@ def target_doh_formula(default_target: float) -> str:
 
 
 def _doh_formula(numerator_columns: tuple[str, ...]) -> str:
-    drr = _ref("Daily Run Rate")
-    numerator = "+".join(_ref(col) for col in numerator_columns)
+    drr = _ref("Daily Run Rate (DRR)")
+    numerator = "+".join(f"N({_ref(col)})" for col in numerator_columns)
     return (
         f"=IFERROR(IF({drr}>0,({numerator})/{drr},\"{NO_SALES_LABEL}\"),\"{NO_SALES_LABEL}\")"
     )
 
 
-def current_stock_doh_formula() -> str:
-    return _doh_formula(("Sellable On Hand Units",))
-
-
-def stock_amazon_doh_formula() -> str:
+def doh_formula() -> str:
     return _doh_formula(("Sellable On Hand Units", "Amazon In-Transit Units"))
 
 
-def stock_own_doh_formula() -> str:
-    return _doh_formula(("Sellable On Hand Units", "Own In-Transit Units"))
-
-
-def total_transit_doh_formula() -> str:
-    return _doh_formula(("Sellable On Hand Units", "Amazon In-Transit Units", "Own In-Transit Units"))
-
-
-def doc_including_open_po_formula() -> str:
-    return _doh_formula(("Sellable On Hand Units", "Open PO Quantity", "Own In-Transit Units"))
-
-
-def total_supply_cover_doh_formula() -> str:
+def doc_formula() -> str:
     return _doh_formula(
-        ("Sellable On Hand Units", "Open PO Quantity", "Amazon In-Transit Units", "Own In-Transit Units")
+        ("Sellable On Hand Units", "Amazon In-Transit Units", "Own In-Transit Units", "Open PO Quantity")
     )
 
 
 def gap_to_target_units_formula() -> str:
     target = _ref("Target DOH")
-    drr = _ref("Daily Run Rate")
+    drr = _ref("Daily Run Rate (DRR)")
     supply = "+".join(
-        _ref(col)
+        f"N({_ref(col)})"
         for col in ("Sellable On Hand Units", "Amazon In-Transit Units", "Own In-Transit Units", "Open PO Quantity")
     )
     return f"=IFERROR(MAX({target}*{drr}-({supply}),0),0)"
 
 
 def cover_bucket_formula() -> str:
-    cover = _ref("Total Supply Cover DOH")
+    cover = _ref("DOC")
     return (
         f"=IF({cover}=\"{NO_SALES_LABEL}\",\"{NO_SALES_LABEL}\","
         f"IF({cover}<5,\"Critical\","
@@ -110,15 +94,10 @@ def formula_for(column: str, window_days: int, default_target: float) -> str | N
     """Return the Excel formula for a column, or None if it is a value column."""
 
     builders = {
-        "Sales Days": lambda: sales_days_formula(window_days),
-        "Daily Run Rate": daily_run_rate_formula,
+        "Daily Run Rate (DRR)": daily_run_rate_formula,
         "Target DOH": lambda: target_doh_formula(default_target),
-        "Current Stock DOH": current_stock_doh_formula,
-        "Stock + Amazon Transit DOH": stock_amazon_doh_formula,
-        "Stock + Own Transit DOH": stock_own_doh_formula,
-        "Total Transit DOH": total_transit_doh_formula,
-        "DOC Including Open PO": doc_including_open_po_formula,
-        "Total Supply Cover DOH": total_supply_cover_doh_formula,
+        "DOH": doh_formula,
+        "DOC": doc_formula,
         "Gap to Target Units": gap_to_target_units_formula,
         "Cover Bucket": cover_bucket_formula,
         "Cover Alert": cover_alert_formula,

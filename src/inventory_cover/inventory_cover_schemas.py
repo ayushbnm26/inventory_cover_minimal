@@ -44,21 +44,15 @@ TEAM_REPORT_HEADERS: tuple[str, ...] = (
     "Main Category",
     "Sub Category",
     "Aligned DOH Target",
-    "Sales Period Start",
-    "Sales Period End",
     "Sales Days",
     "Sales Units",
-    "Daily Run Rate",
+    "Daily Run Rate (DRR)",
     "Sellable On Hand Units",
     "Amazon In-Transit Units",
     "Own In-Transit Units",
     "Open PO Quantity",
-    "Current Stock DOH",
-    "Stock + Amazon Transit DOH",
-    "Stock + Own Transit DOH",
-    "Total Transit DOH",
-    "DOC Including Open PO",
-    "Total Supply Cover DOH",
+    "DOH",
+    "DOC",
     "Target DOH",
     "Gap to Target Units",
     "Cover Bucket",
@@ -69,20 +63,18 @@ TEAM_REPORT_HEADERS: tuple[str, ...] = (
 # Backend master keeps diagnostic flags that are intentionally omitted from the
 # team workbook.
 BACKEND_MASTER_REPORT_HEADERS: tuple[str, ...] = (
-    TEAM_REPORT_HEADERS[:-1] + ("Data Quality Flag", "Remarks")
+    TEAM_REPORT_HEADERS[:8]
+    + ("Sales Period Start", "Sales Period End")
+    + TEAM_REPORT_HEADERS[8:-1]
+    + ("Data Quality Flag", "Remarks")
 )
 
 # Columns whose values are written into Excel cells as live formulas.
 FORMULA_COLUMNS: tuple[str, ...] = (
-    "Sales Days",
-    "Daily Run Rate",
+    "Daily Run Rate (DRR)",
     "Target DOH",
-    "Current Stock DOH",
-    "Stock + Amazon Transit DOH",
-    "Stock + Own Transit DOH",
-    "Total Transit DOH",
-    "DOC Including Open PO",
-    "Total Supply Cover DOH",
+    "DOH",
+    "DOC",
     "Gap to Target Units",
     "Cover Bucket",
     "Cover Alert",
@@ -130,13 +122,9 @@ INTEGER_COLUMNS: frozenset[str] = frozenset(
 DECIMAL_COLUMNS: frozenset[str] = frozenset(
     {
         "Aligned DOH Target",
-        "Daily Run Rate",
-        "Current Stock DOH",
-        "Stock + Amazon Transit DOH",
-        "Stock + Own Transit DOH",
-        "Total Transit DOH",
-        "DOC Including Open PO",
-        "Total Supply Cover DOH",
+        "Daily Run Rate (DRR)",
+        "DOH",
+        "DOC",
         "Target DOH",
     }
 )
@@ -226,8 +214,11 @@ CALCULATION_AUDIT_HEADERS: tuple[str, ...] = (
     "Own Transit Units Used",
     "Open PO Units Used",
     "Target DOH Used",
-    "Total Supply Units",
-    "Cover Formula Used",
+    "DOH Units Used",
+    "Full Supply Units Used",
+    "DOH Formula Used",
+    "DOC Formula Used",
+    "Gap Formula Used",
     "Bucket Formula Used",
     "Warnings",
 )
@@ -464,17 +455,22 @@ class ProductCoverRow:
 
     # Computed outputs (Python mirror of Excel formulas).
     daily_run_rate: float = 0.0
+    doh: Any = NO_SALES_LABEL
+    doc: Any = NO_SALES_LABEL
+    total_supply_units: float = 0.0
+    gap_to_target_units: float = 0.0
+    cover_bucket: str = NO_SALES_LABEL
+    cover_alert: str = NO_SALES_ALERT
+    data_quality_flag: str = "OK"
+
+    # Legacy internal mirrors retained only for migration tolerance. They are
+    # not active report columns or business metrics.
     current_stock_doh: Any = NO_SALES_LABEL
     stock_amazon_doh: Any = NO_SALES_LABEL
     stock_own_doh: Any = NO_SALES_LABEL
     total_transit_doh: Any = NO_SALES_LABEL
     doc_including_open_po: Any = NO_SALES_LABEL
     total_supply_cover_doh: Any = NO_SALES_LABEL
-    total_supply_units: float = 0.0
-    gap_to_target_units: float = 0.0
-    cover_bucket: str = NO_SALES_LABEL
-    cover_alert: str = NO_SALES_ALERT
-    data_quality_flag: str = "OK"
 
     # Backend audit detail.
     source_presence: set[str] = field(default_factory=set)
@@ -504,17 +500,13 @@ class ProductCoverRow:
             "Sales Period End": self.sales_period_end,
             "Sales Days": self.sales_days,
             "Sales Units": self.sales_units,
-            "Daily Run Rate": round(self.daily_run_rate, 4),
+            "Daily Run Rate (DRR)": round(self.daily_run_rate, 4),
             "Sellable On Hand Units": self.on_hand_units,
             "Amazon In-Transit Units": self.amazon_transit_units,
             "Own In-Transit Units": self.own_transit_units,
             "Open PO Quantity": self.open_po_units,
-            "Current Stock DOH": self._round(self.current_stock_doh),
-            "Stock + Amazon Transit DOH": self._round(self.stock_amazon_doh),
-            "Stock + Own Transit DOH": self._round(self.stock_own_doh),
-            "Total Transit DOH": self._round(self.total_transit_doh),
-            "DOC Including Open PO": self._round(self.doc_including_open_po),
-            "Total Supply Cover DOH": self._round(self.total_supply_cover_doh),
+            "DOH": self._round(self.doh),
+            "DOC": self._round(self.doc),
             "Target DOH": self.target_doh,
             "Gap to Target Units": round(self.gap_to_target_units),
             "Cover Bucket": self.cover_bucket,

@@ -9,7 +9,7 @@ The implemented pipelines are:
 3. Pipeline 3: Amazon Vendor Central Sales & Inventory backend pipeline.
 4. Pipeline 4: Final Inventory Cover Calculation Engine.
 
-Pipeline 4 is the core calculation layer. It consumes the latest backend outputs of the three independent source pipelines and produces the final inventory cover report with Daily Run Rate (DRR), Days On Hand (DOH), transit cover, Days Of Cover (DOC), total supply cover, target gap, cover bucket, and cover alert. It is loosely coupled: it reads the source backend artifacts through a stable sheet/column interface contract and never mutates them.
+Pipeline 4 is the core calculation layer. It consumes the latest backend outputs of the three independent source pipelines and produces the final inventory cover report with Daily Run Rate (DRR), DOH, DOC, target gap, cover bucket, and cover alert. It is loosely coupled: it reads the source backend artifacts through a stable sheet/column interface contract and never mutates them.
 
 ## Pipeline Overview
 
@@ -207,6 +207,17 @@ data/processed/inventory_cover/latest/Inventory_Cover_Report_latest.xlsx
 data/processed/inventory_cover/latest/Inventory_Cover_Backend_Audit_latest.xlsx
 ```
 
+Before running the full inventory-cover workflow, place source files here:
+
+```text
+data/incoming/po_items/                         multiple PO Items reports
+data/incoming/sales/                            Vendor Central Sales report(s)
+data/incoming/inventory/                        Vendor Central Inventory report(s)
+data/reference/sales_inventory_mapping/         optional mapping workbook
+```
+
+For the full Google Sheets B2B run shown below, B2B dispatch comes from the Google Sheets API. No local B2B Excel raw file is required.
+
 Team workbook sheets. The team-facing report intentionally omits backend-only diagnostic columns such as `Data Quality Flag`; those remain in the audit workbook. `Formula_Audit` is hidden by default and can be unhidden when formula traceability is needed:
 
 ```text
@@ -237,21 +248,19 @@ Run_Metadata
 Formula logic (engraved into the main report cells and `Formula_Audit`, all divide-by-zero safe):
 
 ```text
-Sales Days              = MIN(window, Sales Period End - Sales Period Start + 1)  (window default 30)
-Daily Run Rate          = Sales Units / Sales Days
-Current Stock DOH       = Sellable On Hand Units / DRR
-Stock + Amazon Transit  = (On Hand + Amazon In-Transit) / DRR
-Stock + Own Transit     = (On Hand + Own In-Transit) / DRR
-Total Transit DOH       = (On Hand + Amazon In-Transit + Own In-Transit) / DRR
-DOC Including Open PO    = (On Hand + Open PO + Own In-Transit) / DRR
-Total Supply Cover DOH  = (On Hand + Open PO + Amazon In-Transit + Own In-Transit) / DRR
-Gap to Target Units     = MAX(Target DOH * DRR - (On Hand + Amazon + Own + Open PO), 0)
+Sales Days              = computed from the latest Sales source period, capped to the configured window
+Daily Run Rate (DRR)    = Sales Units / Sales Days
+DOH                     = (Sellable On Hand Units + Amazon In-Transit Units) / DRR
+DOC                     = (Sellable On Hand Units + Amazon In-Transit Units + Own In-Transit Units + Open PO Quantity) / DRR
 Target DOH              = Aligned DOH Target if available else configured default target (30)
+Gap to Target Units     = MAX(Target DOH * DRR - (Sellable On Hand Units + Amazon In-Transit Units + Own In-Transit Units + Open PO Quantity), 0)
+Cover Bucket            = bucket assigned from DOC
+Cover Alert             = alert text assigned from Cover Bucket
 ```
 
-When DRR is zero, the DOH/DOC columns show `No Sales` instead of dividing by zero.
+When DRR is zero, `DOH` and `DOC` show `No Sales` instead of dividing by zero.
 
-Cover bucket thresholds (based on Total Supply Cover DOH):
+Cover bucket thresholds (based on DOC):
 
 ```text
 < 5 days      Critical      Immediate action
@@ -264,7 +273,7 @@ No DRR        No Sales      No sales in selected period
 
 Blank numeric policy: blank `Sales Units`, `Sellable On Hand Units`, `Amazon In-Transit Units`, `Own In-Transit Units`, and `Open PO Quantity` are treated as zero for calculation only. Raw source values are preserved in the source backend workbooks and traced in the backend audit workbook.
 
-Products with no sales row still show the latest selected sales period when a sales source exists, so the team can see the period being evaluated. They remain classified as `No Sales` because DRR is zero.
+Products with no sales row still keep the latest selected sales period in backend/audit context when a sales source exists. They remain classified as `No Sales` because DRR is zero.
 
 Run the engine on the latest source outputs:
 
@@ -275,10 +284,36 @@ python scripts/run_inventory_cover_pipeline.py
 
 Run the entire project end-to-end (all source pipelines, then the engine):
 
+PowerShell / Windows:
+
+```powershell
+python -m inventory_cover.cli run-full-inventory-cover `
+  --po-input-dir data/incoming/po_items `
+  --po-min-files 2 `
+  --po-max-files 10 `
+  --sales-input-dir data/incoming/sales `
+  --inventory-input-dir data/incoming/inventory `
+  --mapping-input-dir data/reference/sales_inventory_mapping `
+  --require-sales `
+  --require-inventory `
+  --allow-multiple-sales-files `
+  --allow-multiple-inventory-files `
+  --b2b-source google-sheets `
+  --b2b-google-spreadsheet-id <B2B_GOOGLE_SPREADSHEET_ID> `
+  --b2b-google-credentials-path secrets/google_oauth/credentials.json `
+  --b2b-google-token-path secrets/google_oauth/token.json `
+  --b2b-as-of-date 2026-07-02 `
+  --b2b-lookback-days 2 `
+  --sales-window-days 30 `
+  --default-target-doh 30 `
+  --min-free-gb 1 `
+  --log-level INFO
+```
+
+Equivalent single-line CLI:
+
 ```bash
-python -m inventory_cover.cli run-full-inventory-cover
-python -m inventory_cover.cli run-full-inventory-cover --b2b-source google-sheets
-python -m inventory_cover.cli run-full-inventory-cover --b2b-source google-sheets --send-email --email-dry-run
+python -m inventory_cover.cli run-full-inventory-cover --po-input-dir data/incoming/po_items --po-min-files 2 --po-max-files 10 --sales-input-dir data/incoming/sales --inventory-input-dir data/incoming/inventory --mapping-input-dir data/reference/sales_inventory_mapping --require-sales --require-inventory --allow-multiple-sales-files --allow-multiple-inventory-files --b2b-source google-sheets --b2b-google-spreadsheet-id <B2B_GOOGLE_SPREADSHEET_ID> --b2b-google-credentials-path secrets/google_oauth/credentials.json --b2b-google-token-path secrets/google_oauth/token.json --b2b-as-of-date 2026-07-02 --b2b-lookback-days 2 --sales-window-days 30 --default-target-doh 30 --min-free-gb 1 --log-level INFO
 ```
 
 ## Automated Email Delivery
@@ -434,10 +469,10 @@ INVENTORY_DASHBOARD_URL=<streamlit-dashboard-url>
 Run the complete pipeline and upload the latest report after Pipeline 4 succeeds:
 
 ```bash
-python -m inventory_cover.cli run-full-inventory-cover --b2b-source google-sheets --send-email
+python -m inventory_cover.cli run-full-inventory-cover --b2b-source google-sheets
 ```
 
-A dry-run email command still works and preserves the Excel attachment behavior:
+A dry-run email command still works as an optional email-layer test and preserves the Excel attachment behavior:
 
 ```bash
 python -m inventory_cover.cli run-full-inventory-cover --b2b-source google-sheets --send-email --email-dry-run

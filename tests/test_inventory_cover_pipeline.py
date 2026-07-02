@@ -12,7 +12,7 @@ from inventory_cover.calculations.inventory_cover_builder import classify_bucket
 from inventory_cover.cli import main as cli_main
 from inventory_cover.config import InventoryCoverPipelineConfig
 from inventory_cover.exceptions import CatastrophicPipelineError
-from inventory_cover.inventory_cover_schemas import ProductCoverRow
+from inventory_cover.inventory_cover_schemas import TEAM_REPORT_HEADERS, ProductCoverRow
 from inventory_cover.pipelines.inventory_cover_pipeline import InventoryCoverPipeline
 
 
@@ -168,7 +168,7 @@ def test_compute_product_buckets(cover: float, bucket: str) -> None:
     product = _product_with_cover(cover)
     compute_product(product, _Cfg())
     assert product.daily_run_rate == pytest.approx(1.0)
-    assert product.total_supply_cover_doh == pytest.approx(cover)
+    assert product.doc == pytest.approx(cover)
     assert product.cover_bucket == bucket
 
 
@@ -193,8 +193,8 @@ def test_divide_by_zero_returns_no_sales() -> None:
     product.on_hand_units = 100
     compute_product(product, _Cfg())
     assert product.daily_run_rate == 0
-    assert product.current_stock_doh == "No Sales"
-    assert product.total_supply_cover_doh == "No Sales"
+    assert product.doh == "No Sales"
+    assert product.doc == "No Sales"
     assert product.cover_bucket == "No Sales"
 
 
@@ -256,6 +256,77 @@ def test_team_workbook_omits_data_quality_flag_but_backend_keeps_it(tmp_path: Pa
     backend = _read_table(result.backend_output_file, "Inventory_Cover_Master")
     assert "Data Quality Flag" not in team[0]
     assert "Data Quality Flag" in backend[0]
+
+
+def test_team_report_headers_are_simplified_contract(tmp_path: Path) -> None:
+    expected_headers = [
+        "Model Number / SKU",
+        "ASIN",
+        "Brand",
+        "Brand Name",
+        "Vendor",
+        "Main Category",
+        "Sub Category",
+        "Aligned DOH Target",
+        "Sales Days",
+        "Sales Units",
+        "Daily Run Rate (DRR)",
+        "Sellable On Hand Units",
+        "Amazon In-Transit Units",
+        "Own In-Transit Units",
+        "Open PO Quantity",
+        "DOH",
+        "DOC",
+        "Target DOH",
+        "Gap to Target Units",
+        "Cover Bucket",
+        "Cover Alert",
+        "Remarks",
+    ]
+    config = make_sources(
+        tmp_path,
+        sales_rows=[_full_window_sales("A1", 30)],
+        inventory_rows=[_inventory_row("A1", 100)],
+    )
+    result = InventoryCoverPipeline(config).run()
+    workbook = load_workbook(result.team_output_file, data_only=True)
+    headers = [cell.value for cell in workbook["Inventory_Cover_Report"][1]]
+    workbook.close()
+
+    assert list(TEAM_REPORT_HEADERS) == expected_headers
+    assert headers == expected_headers
+    old_columns = {
+        "Sales Period Start",
+        "Sales Period End",
+        "Current Stock DOH",
+        "Stock + Amazon Transit DOH",
+        "Stock + Own Transit DOH",
+        "Total Transit DOH",
+        "DOC Including Open PO",
+        "Total Supply Cover DOH",
+    }
+    assert old_columns.isdisjoint(headers)
+
+
+def test_simplified_doh_doc_gap_and_bucket_use_doc(tmp_path: Path) -> None:
+    config = make_sources(
+        tmp_path,
+        sales_rows=[_full_window_sales("A1", 150)],
+        inventory_rows=[_inventory_row("A1", 10, amz=15)],
+        b2b_rows=[{"ASIN": "A1", "Model Number": "M-A1", "Dispatch Qty": 20, "Included In Lookback Window": True}],
+        po_rows=[{"ASIN": "A1", "Model Number": "M-A1", "PO": "PO1", "Open PO Qty - Final": 30}],
+        asin_rows=[{"ASIN": "A1", "SKU": "SKU-A1", "Aligned DOH Target": 30}],
+    )
+    result = InventoryCoverPipeline(config).run()
+    row = _read_table(result.team_output_file, "Inventory_Cover_Report")[0]
+
+    assert row["Sales Days"] == 30
+    assert row["Sales Units"] == 150
+    assert row["Daily Run Rate (DRR)"] == pytest.approx(5.0)
+    assert row["DOH"] == pytest.approx(5.0)
+    assert row["DOC"] == pytest.approx(15.0)
+    assert row["Gap to Target Units"] == 75
+    assert row["Cover Bucket"] == "Watch"
 
 
 def test_all_sources_missing_raises(tmp_path: Path) -> None:
@@ -331,18 +402,37 @@ def test_team_cells_have_formulas_with_cached_values(tmp_path: Path) -> None:
     )
     result = InventoryCoverPipeline(config).run()
     rows = _read_table(result.team_output_file, "Inventory_Cover_Report")
-    assert rows[0]["Daily Run Rate"] == pytest.approx(1.0)
-    assert rows[0]["Current Stock DOH"] == pytest.approx(100.0)
+    assert rows[0]["Daily Run Rate (DRR)"] == pytest.approx(1.0)
+    assert rows[0]["DOH"] == pytest.approx(110.0)
 
-    drr = _formula_cell(result.team_output_file, "Inventory_Cover_Report", "Daily Run Rate")
-    assert isinstance(drr, str) and drr.startswith("=") and "K2" in drr
+    sales_days = _formula_cell(result.team_output_file, "Inventory_Cover_Report", "Sales Days")
+    assert not (isinstance(sales_days, str) and sales_days.startswith("="))
+
+    drr = _formula_cell(result.team_output_file, "Inventory_Cover_Report", "Daily Run Rate (DRR)")
+    assert isinstance(drr, str) and drr.startswith("=") and "I2" in drr and "J2" in drr
     assert "[@" not in drr
-    for header in ("Current Stock DOH", "Total Supply Cover DOH", "Cover Bucket", "Gap to Target Units"):
+    for header in ("DOH", "DOC", "Cover Bucket", "Gap to Target Units"):
         formula = _formula_cell(result.team_output_file, "Inventory_Cover_Report", header)
         assert isinstance(formula, str) and formula.startswith("=")
 
-    audit_drr = _formula_cell(result.team_output_file, "Formula_Audit", "Daily Run Rate")
+    audit_drr = _formula_cell(result.team_output_file, "Formula_Audit", "Daily Run Rate (DRR)")
     assert isinstance(audit_drr, str) and audit_drr.startswith("=")
+
+
+def test_no_sales_doh_and_doc_are_text_not_excel_errors(tmp_path: Path) -> None:
+    config = make_sources(tmp_path, inventory_rows=[_inventory_row("NS1", 10, amz=15)])
+    result = InventoryCoverPipeline(config).run()
+    row = _read_table(result.team_output_file, "Inventory_Cover_Report")[0]
+
+    assert row["Daily Run Rate (DRR)"] == 0
+    assert row["DOH"] == "No Sales"
+    assert row["DOC"] == "No Sales"
+    assert row["Cover Bucket"] == "No Sales"
+
+    for header in ("DOH", "DOC"):
+        formula = _formula_cell(result.team_output_file, "Inventory_Cover_Report", header)
+        assert isinstance(formula, str)
+        assert "#DIV/0!" not in formula
 
 
 def test_team_workbook_has_no_excel_table_parts(tmp_path: Path) -> None:

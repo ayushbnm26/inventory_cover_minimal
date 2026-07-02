@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +17,7 @@ from inventory_cover.config import (
     GoogleDriveReportConfig,
     InventoryCoverPipelineConfig,
     PipelineConfig,
+    PROJECT_ROOT,
     SalesInventoryPipelineConfig,
     google_drive_report_config_from_values,
 )
@@ -358,6 +359,7 @@ def _stage_input_folder(folder: Path, sources: list[Path], args: argparse.Namesp
 
 
 def run_full_inventory_cover_from_args(args: argparse.Namespace) -> int:
+    _print_inventory_cover_preflight(args)
     source_ok = True
     if not args.skip_source_pipelines:
         print("Step 1/2: Running source pipelines...")
@@ -523,6 +525,7 @@ def run_source_pipelines_from_args(args: argparse.Namespace) -> int:
     mode = "parallel" if args.parallel else "sequential"
     print(f"Central source pipeline run mode: {mode}")
     print(f"Free disk space at run root: {free_gb:.2f} GB")
+    _print_source_preflight(args)
     if args.parallel:
         print("Parallel run roots are isolated under: " + str(Path(args.run_root) / "source_pipelines"))
 
@@ -628,6 +631,66 @@ def _project_dotenv_values() -> dict[str, str]:
         env_file = Path(".env")
         _DOTENV_CACHE = load_dotenv_values(env_file) if env_file.exists() else {}
     return _DOTENV_CACHE
+
+
+def _print_inventory_cover_preflight(args: argparse.Namespace) -> None:
+    print("Inventory cover preflight:")
+    _print_source_preflight(args)
+    processed_dir = Path(getattr(args, "output_dir", None) or args.processed_dir)
+    print("  Output latest report paths:")
+    print(f"    Team report: {_display_path(processed_dir / 'latest' / 'Inventory_Cover_Report_latest.xlsx')}")
+    print(
+        "    Backend audit: "
+        f"{_display_path(processed_dir / 'latest' / 'Inventory_Cover_Backend_Audit_latest.xlsx')}"
+    )
+    print(f"  Run folder pattern: {_display_path(Path(args.run_root)).rstrip('/')}/<RUN_ID>/")
+
+
+def _print_source_preflight(args: argparse.Namespace) -> None:
+    b2b_mode = _b2b_source_mode_from_args(getattr(args, "b2b_source", None))
+    print("  Raw input locations before running:")
+    if not getattr(args, "skip_po_items", False):
+        print(f"    PO Items raw folder: {_display_path(args.po_input_dir, trailing_slash=True)}")
+    if not getattr(args, "skip_sales_inventory", False):
+        print(f"    Vendor Central Sales raw folder: {_display_path(args.sales_input_dir, trailing_slash=True)}")
+        print(f"    Vendor Central Inventory raw folder: {_display_path(args.inventory_input_dir, trailing_slash=True)}")
+        print(f"    Optional Sales/Inventory mapping folder: {_display_path(args.mapping_input_dir, trailing_slash=True)}")
+    if not getattr(args, "skip_b2b_dispatch", False):
+        if b2b_mode == "google_sheets":
+            credentials = _path_arg_or_env(
+                getattr(args, "b2b_google_credentials_path", None),
+                "B2B_GOOGLE_CREDENTIALS_PATH",
+                B2BDispatchPipelineConfig.google_credentials_path,
+            )
+            token = _path_arg_or_env(
+                getattr(args, "b2b_google_token_path", None),
+                "B2B_GOOGLE_TOKEN_PATH",
+                B2BDispatchPipelineConfig.google_token_path,
+            )
+            as_of = getattr(args, "b2b_as_of_date", None) or date.today()
+            lookback_days = int(getattr(args, "b2b_lookback_days", B2BDispatchPipelineConfig.lookback_days))
+            lookback_start = as_of - timedelta(days=lookback_days)
+            print("    B2B Dispatch source: Google Sheets API; no local B2B Excel raw file required for this run")
+            print(f"    B2B Google credentials path: {_display_path(credentials)}")
+            print(f"    B2B Google token path: {_display_path(token)}")
+            print(
+                "    B2B as-of date and inclusive lookback window: "
+                f"{as_of.isoformat()} ({lookback_start.isoformat()} through {as_of.isoformat()})"
+            )
+        else:
+            print(f"    B2B Dispatch raw folder: {_display_path(args.b2b_input_dir, trailing_slash=True)}")
+
+
+def _display_path(path: Path | str, *, trailing_slash: bool = False) -> str:
+    raw = Path(path)
+    try:
+        resolved = raw if raw.is_absolute() else (PROJECT_ROOT / raw)
+        display = resolved.resolve().relative_to(PROJECT_ROOT.resolve()).as_posix()
+    except Exception:
+        display = raw.as_posix()
+    if trailing_slash and not display.endswith("/"):
+        display += "/"
+    return display
 
 
 def _build_source_pipeline_tasks(args: argparse.Namespace) -> list[SourcePipelineTask]:

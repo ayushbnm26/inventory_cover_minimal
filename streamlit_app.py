@@ -58,14 +58,15 @@ PRIORITY_COLUMNS = (
     "Model Number / SKU",
     "SKU",
     "Product Title",
+    "Daily Run Rate (DRR)",
     "Daily Run Rate",
     "Sales Units",
     "Sellable On Hand Units",
     "Amazon In-Transit Units",
     "Own In-Transit Units",
     "Open PO Quantity",
+    "DOC",
     "Total Supply Cover DOH",
-    "DOC Including Open PO",
     "Gap to Target Units",
     "Target DOH",
     "Cover Bucket",
@@ -219,9 +220,15 @@ def priority_action_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         frame["_priority"] = frame["Cover Bucket"].map(PRIORITY_ORDER).fillna(999)
     else:
         frame["_priority"] = 999
-    frame["_cover"] = _numeric_series(frame, "Total Supply Cover DOH")
+    cover_column = _cover_metric_column(frame)
+    drr_column = _drr_metric_column(frame)
+    frame["_cover"] = _numeric_series(frame, cover_column) if cover_column else pd.Series(
+        [pd.NA] * len(frame), index=frame.index, dtype="Float64"
+    )
     frame["_gap"] = _numeric_series(frame, "Gap to Target Units")
-    frame["_drr"] = _numeric_series(frame, "Daily Run Rate")
+    frame["_drr"] = _numeric_series(frame, drr_column) if drr_column else pd.Series(
+        [pd.NA] * len(frame), index=frame.index, dtype="Float64"
+    )
     sorted_frame = frame.sort_values(
         by=["_priority", "_cover", "_gap", "_drr"],
         ascending=[True, True, False, False],
@@ -358,7 +365,7 @@ def _render_charts(df: pd.DataFrame) -> None:
     if not low_cover.empty:
         chart_cols[1].bar_chart(low_cover)
     else:
-        chart_cols[1].info("Total Supply Cover DOH is not available for selling SKUs.")
+        chart_cols[1].info("DOC is not available for selling SKUs.")
 
     supply = _supply_summary(df)
     if not supply.empty:
@@ -386,7 +393,7 @@ def _render_no_sales(df: pd.DataFrame) -> None:
         ),
     )
     with st.expander(f"No Sales SKUs ({len(rows):,})"):
-        st.write("Rows in this section have zero Daily Run Rate in the official report.")
+        st.write("Rows in this section have zero Daily Run Rate (DRR) in the official report.")
         st.dataframe(rows[columns], hide_index=True, use_container_width=True)
 
 
@@ -430,19 +437,26 @@ def _looks_like_inventory_cover_sheet(df: pd.DataFrame) -> bool:
     if df.empty:
         return False
     columns = set(df.columns)
-    return "Cover Bucket" in columns or {"ASIN", "Total Supply Cover DOH"}.issubset(columns)
+    return (
+        "Cover Bucket" in columns
+        or {"ASIN", "DOC"}.issubset(columns)
+        or {"ASIN", "Total Supply Cover DOH"}.issubset(columns)
+    )
 
 
 def _missing_expected_fields(df: pd.DataFrame) -> tuple[str, ...]:
     expected = (
         "Cover Bucket",
-        "Total Supply Cover DOH",
         "Gap to Target Units",
-        "Daily Run Rate",
         "Sellable On Hand Units",
         "Open PO Quantity",
     )
-    return tuple(column for column in expected if column not in df.columns)
+    missing = [column for column in expected if column not in df.columns]
+    if not _cover_metric_column(df):
+        missing.append("DOC")
+    if not _drr_metric_column(df):
+        missing.append("Daily Run Rate (DRR)")
+    return tuple(missing)
 
 
 def _kpi_values(df: pd.DataFrame) -> list[tuple[str, str]]:
@@ -473,17 +487,35 @@ def _top_numeric(df: pd.DataFrame, column: str, *, largest: bool) -> pd.Series:
 
 
 def _lowest_cover(df: pd.DataFrame) -> pd.Series:
-    if "Total Supply Cover DOH" not in df.columns:
+    cover_column = _cover_metric_column(df)
+    if not cover_column:
         return pd.Series(dtype="float64")
     frame = df.copy()
-    frame["_cover"] = _numeric_series(frame, "Total Supply Cover DOH")
-    if "Daily Run Rate" in frame.columns:
-        frame["_drr"] = _numeric_series(frame, "Daily Run Rate")
+    frame["_cover"] = _numeric_series(frame, cover_column)
+    drr_column = _drr_metric_column(frame)
+    if drr_column:
+        frame["_drr"] = _numeric_series(frame, drr_column)
         frame = frame[frame["_drr"] > 0]
     frame = frame.dropna(subset=["_cover"]).sort_values("_cover").head(10)
     if frame.empty:
         return pd.Series(dtype="float64")
     return frame.set_index(_label_series(frame))["_cover"]
+
+
+def _cover_metric_column(df: pd.DataFrame) -> str:
+    if "DOC" in df.columns:
+        return "DOC"
+    if "Total Supply Cover DOH" in df.columns:
+        return "Total Supply Cover DOH"
+    return ""
+
+
+def _drr_metric_column(df: pd.DataFrame) -> str:
+    if "Daily Run Rate (DRR)" in df.columns:
+        return "Daily Run Rate (DRR)"
+    if "Daily Run Rate" in df.columns:
+        return "Daily Run Rate"
+    return ""
 
 
 def _supply_summary(df: pd.DataFrame) -> pd.Series:
