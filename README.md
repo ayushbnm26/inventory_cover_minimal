@@ -1,116 +1,194 @@
 # Inventory Cover Reporting Engine
 
-This project is a local Python reporting engine for Amazon Vendor Central inventory-cover automation.
+## Purpose
 
-The implemented pipelines are:
+This project is a local Python reporting engine for Amazon Vendor Central inventory-cover workflows.
 
-1. Pipeline 1: Amazon PO Items consolidation.
-2. Pipeline 2: B2B Dispatch Tracker backend pipeline.
-3. Pipeline 3: Amazon Vendor Central Sales & Inventory backend pipeline.
-4. Pipeline 4: Final Inventory Cover Calculation Engine.
+It converts source exports and trackers into validated backend artifacts, then produces a final inventory-cover report for operating review. Pipelines 1, 2, and 3 are independent ingestion pipelines. Pipeline 4 consumes their stable latest backend outputs through sheet and column contracts; it does not depend on the internal file-reading logic of the source pipelines and does not mutate source artifacts.
 
-Pipeline 4 is the core calculation layer. It consumes the latest backend outputs of the three independent source pipelines and produces the final inventory cover report with Daily Run Rate (DRR), DOH, DOC, target gap, cover bucket, and cover alert. It is loosely coupled: it reads the source backend artifacts through a stable sheet/column interface contract and never mutates them.
+## System Overview
 
-## Pipeline Overview
+```text
+Amazon PO Items exports
+        │
+        ▼
+Pipeline 1 — PO Items Consolidation
+        │
+        ├── latest backend: PO_Items_Backend_Audit_latest.xlsx / PO_Items_Master
+        │
+B2B Dispatch Tracker Excel or Google Sheets
+        │
+        ▼
+Pipeline 2 — B2B Dispatch Tracker
+        │
+        ├── latest backend: B2B_Dispatch_Backend_Audit_latest.xlsx / B2B_Dispatch_Master
+        │
+Amazon Vendor Central Sales export + Inventory export
+        │
+        ▼
+Pipeline 3 — Sales & Inventory Backend
+        │
+        ├── latest backend: Sales_Backend_Audit_latest.xlsx / Sales_Master
+        └── latest backend: Inventory_Backend_Audit_latest.xlsx / Inventory_Master
 
-### Pipeline 1: PO Items
+Pipeline 4 — Inventory Cover Calculation Engine
+        │
+        ├── Inventory_Cover_Report_latest.xlsx
+        └── Inventory_Cover_Backend_Audit_latest.xlsx
 
-Pipeline 1 reads multiple Amazon PO Items Excel exports, standardizes the rows, validates the run, preserves backend traceability, and writes:
+Optional layers:
+        ├── SMTP email delivery
+        ├── Google Drive latest-report upload
+        └── Streamlit read-only dashboard
+```
 
-- A simple team workbook for sharing and PO item clubbing.
-- A backend audit workbook for logs, validation, duplicates, source traceability, and run review.
+Pipeline 4 is the calculation boundary. Email, Google Drive, and Streamlit are delivery or consumption layers and do not change calculation logic.
 
-Input folder:
+## Repository Layout
+
+```text
+src/inventory_cover/        Python package: configuration, IO, normalization, pipelines, reports, validation.
+scripts/                    Thin script wrappers for running pipelines from a checkout.
+tests/                      Pytest suite using synthetic fixtures.
+data/incoming/              Local raw input folders. Ignored by Git.
+data/reference/             Local reference workbooks. Ignored by Git.
+data/processed/             Latest processed artifacts. Ignored by Git.
+runs/                       Timestamped run folders with copied inputs, outputs, logs, metadata, and validation files.
+secrets/                    Local Google credentials and tokens. Ignored by Git.
+.streamlit/                 Local Streamlit secrets template and private dashboard secrets.
+streamlit_app.py            Read-only dashboard entrypoint.
+pyproject.toml              Package metadata, dependencies, and CLI entrypoint.
+```
+
+## Pipelines
+
+### Pipeline 1 — PO Items Consolidation
+
+**Purpose**
+
+Consolidates multiple Amazon PO Items Excel exports into one normalized PO backend and one simplified team workbook.
+
+**Inputs**
 
 ```text
 data/incoming/po_items/
 ```
 
-Drop the day's PO Items workbooks into this folder before running the pipeline. The engine will discover the files in that directory, process them for the current run, and copy the raw inputs into the timestamped `runs/<RUN_ID>/inputs/` folder for traceability.
-
-Latest outputs:
+Default file policy:
 
 ```text
+Minimum files: 2
+Maximum files: 10
+Allowed file type: .xlsx
+Ignored files: temporary Excel files beginning with ~$
+```
+
+Use `--allow-single-file` only for an intentional one-file run. Use `--allow-more-than-max-files` only after confirming the input folder is correct.
+
+**Processing responsibility**
+
+- Discovers PO Items workbooks.
+- Copies raw inputs into the run folder.
+- Detects and normalizes PO item rows.
+- Preserves source file, sheet, and source-row traceability.
+- Flags duplicate business rows.
+- Optionally drops exact duplicate rows with `--dedupe-exact-rows`.
+
+**Outputs**
+
+```text
+runs/<RUN_ID>/outputs/po_items/PO_Items_Team_Workbook_<RUN_ID>.xlsx
+runs/<RUN_ID>/outputs/po_items/PO_Items_Backend_Audit_<RUN_ID>.xlsx
+
 data/processed/po_items/latest/PO_Items_Team_Workbook_latest.xlsx
 data/processed/po_items/latest/PO_Items_Backend_Audit_latest.xlsx
 ```
 
-### Pipeline 2: B2B Dispatch Tracker
+Team workbook sheets:
 
-Pipeline 2 reads the daily B2B Dispatch Tracker workbook, extracts only RK, Clicktech, and Etrade dispatch sheets, filters rows by dispatch date, and writes a backend-only audit workbook for later inventory-cover reporting.
+```text
+PO_Items
+Column_Guide
+```
 
-Input folder:
+Backend audit workbook sheets:
+
+```text
+PO_Items_Master
+Run_Summary
+File_Audit
+Validation_Issues
+Duplicates
+```
+
+**Main commands**
+
+```bash
+python -m inventory_cover.cli run-po-items --input-dir data/incoming/po_items
+python scripts/run_po_items_pipeline.py --input-dir data/incoming/po_items
+```
+
+### Pipeline 2 — B2B Dispatch Tracker
+
+**Purpose**
+
+Builds the B2B dispatch backend used by Pipeline 4 as own in-transit quantity.
+
+**Inputs**
+
+Local Excel mode:
 
 ```text
 data/incoming/b2b_dispatch/
 ```
 
-Drop the daily B2B Dispatch workbook into this folder before running the pipeline. The engine reads the current file(s), builds the backend audit, and preserves a run copy under `runs/<RUN_ID>/inputs/`.
-
-Latest output:
+Google Sheets mode:
 
 ```text
+Configured spreadsheet tabs:
+RK PO 007GK
+CLICKTECK DISPATCH 
+ETRADE DISPATCH 
+```
+
+The source spelling `CLICKTECK` is intentional. The reader also tolerates `CLICKTECH` through normalized title matching.
+
+**Processing responsibility**
+
+- Reads the B2B Dispatch Tracker from local Excel or Google Sheets.
+- Extracts RK, Clicktech, and Etrade dispatch sheets only.
+- Filters rows by an inclusive dispatch-date window.
+- Preserves actual source tab names in audit output.
+- Writes a backend-only workbook; no team workbook is produced.
+- Treats no rows in the lookback window as a warning and writes an empty latest backend workbook for downstream zero-transit behavior.
+
+**Outputs**
+
+```text
+runs/<RUN_ID>/outputs/b2b_dispatch/B2B_Dispatch_Backend_Audit_<RUN_ID>.xlsx
 data/processed/b2b_dispatch/latest/B2B_Dispatch_Backend_Audit_latest.xlsx
 ```
 
-Pipeline 2 does not create a team-facing workbook.
+Backend audit workbook sheets:
 
-Local Excel mode remains the fallback and the default:
+```text
+B2B_Dispatch_Master
+Run_Summary
+Sheet_Audit
+Validation_Issues
+Duplicates
+```
+
+**Main commands**
+
+Local Excel mode:
 
 ```bash
 python -m inventory_cover.cli run-b2b-dispatch --input-dir data/incoming/b2b_dispatch
 python scripts/run_b2b_dispatch_pipeline.py --input-dir data/incoming/b2b_dispatch
 ```
 
-Pipeline 2 can also acquire the B2B dispatch source directly from Google Sheets. This mode still writes the same backend workbook and sheet consumed by Pipeline 4:
-
-```text
-data/processed/b2b_dispatch/latest/B2B_Dispatch_Backend_Audit_latest.xlsx
-sheet: B2B_Dispatch_Master
-```
-
-Pipeline 4 continues to consume only the latest backend artifact and does not read Google Sheets directly.
-
-Google Sheets mode reads only these three tabs from the configured spreadsheet:
-
-```text
-RK PO 007GK
-CLICKTECK DISPATCH 
-ETRADE DISPATCH 
-```
-
-The source tab spelling is `CLICKTECK`; the reader also tolerates the historical `CLICKTECH` spelling through normalized title matching. Actual tab names, including trailing spaces, are preserved in audit output.
-
-The dispatch date window is inclusive. With `--b2b-as-of-date 2026-06-30 --b2b-lookback-days 2`, Pipeline 2 includes dispatch dates 2026-06-28, 2026-06-29, and 2026-06-30. Rows outside the window are excluded from `B2B_Dispatch_Master` and represented in validation/audit output.
-
-Google Sheets OAuth setup:
-
-1. In Google Cloud, create or select a project.
-2. Enable the Google Sheets API.
-3. Configure an OAuth consent screen appropriate for an internal Desktop app.
-4. Create OAuth Client ID credentials for a Desktop app.
-5. Download the client JSON and save it locally as:
-
-```text
-secrets/google_oauth/credentials.json
-```
-
-The Google account that authorizes the Desktop flow only needs viewer access to the spreadsheet. The integration uses readonly scope only:
-
-```text
-https://www.googleapis.com/auth/spreadsheets.readonly
-```
-
-Configure Google mode with process environment variables or a local `.env` file:
-
-```text
-B2B_GOOGLE_SHEETS_ENABLED=false
-B2B_GOOGLE_SPREADSHEET_ID=<google-spreadsheet-id>
-B2B_GOOGLE_CREDENTIALS_PATH=secrets/google_oauth/credentials.json
-B2B_GOOGLE_TOKEN_PATH=secrets/google_oauth/token.json
-```
-
-Or pass the mode and spreadsheet settings on the CLI:
+Google Sheets mode:
 
 ```bash
 python -m inventory_cover.cli run-b2b-dispatch \
@@ -126,30 +204,21 @@ python scripts/run_b2b_dispatch_pipeline.py \
   --google-spreadsheet-id <google-spreadsheet-id>
 ```
 
-The first successful OAuth run creates:
+**Validation and traceability**
 
-```text
-secrets/google_oauth/token.json
-```
+- Local Excel mode fails if no `.xlsx` file is found.
+- Local Excel mode fails on multiple files unless `--allow-multiple-files` is used.
+- Target sheet validation fails if no RK, Clicktech, or Etrade target sheet is found.
+- Missing target sheets are errors by default and warnings only with `--allow-missing-target-sheets`.
+- The date window is inclusive. For example, `--b2b-as-of-date 2026-06-30 --b2b-lookback-days 2` includes 2026-06-28 through 2026-06-30.
 
-Treat `token.json` as a secret: it grants spreadsheet access as the authorized user. Never commit `credentials.json`, `token.json`, `.env`, or generated workbooks. These paths are intentionally ignored by Git.
+### Pipeline 3 — Sales & Inventory Backend
 
-Troubleshooting Google Sheets mode:
+**Purpose**
 
-| Symptom | Likely cause | Action |
-| --- | --- | --- |
-| `GOOGLE_SPREADSHEET_ID_MISSING` | Spreadsheet ID was not configured | Set `B2B_GOOGLE_SPREADSHEET_ID` or pass `--google-spreadsheet-id`. |
-| `GOOGLE_CREDENTIALS_FILE_MISSING` | OAuth client JSON is absent | Save the Desktop OAuth client JSON to `secrets/google_oauth/credentials.json` or set `B2B_GOOGLE_CREDENTIALS_PATH`. |
-| `GOOGLE_OAUTH_TOKEN_ERROR` or HTTP 401 | Token expired, revoked, or scoped incorrectly | Delete `secrets/google_oauth/token.json` and rerun to authorize with readonly scope. |
-| HTTP 403 / `GOOGLE_SPREADSHEET_ACCESS_DENIED` | Authorized user lacks access | Share the spreadsheet with that Google account as a viewer. |
-| `MISSING_TARGET_SHEET` | Required tab title was not found | Verify the RK, CLICKTECK, and ETRADE tab names in the source spreadsheet. |
-| `DATE_COLUMN_MISSING` | Dispatch date header was not found | Verify the configured header row has `DATE` for RK or `Date` for CLICKTECK/ETRADE. |
+Normalizes Amazon Vendor Central Sales and Inventory exports into backend artifacts consumed by Pipeline 4.
 
-### Pipeline 3: Sales & Inventory
-
-Pipeline 3 reads Amazon Vendor Central sales and inventory Excel exports, standardizes their columns, parses report metadata, validates gently, preserves source traceability, and writes backend-only audit artifacts for the future calculation engine.
-
-Input folders:
+**Inputs**
 
 ```text
 data/incoming/sales/
@@ -157,72 +226,150 @@ data/incoming/inventory/
 data/reference/sales_inventory_mapping/
 ```
 
-Drop the daily sales export into `data/incoming/sales/` and the daily inventory export into `data/incoming/inventory/`. The mapping folder is optional and may stay static if you use it.
+The mapping folder is optional. If exactly one `.xlsx` workbook is present, Pipeline 3 uses it as an ASIN/SKU reference for blank identifiers only. Expected mapping columns are:
 
-The mapping folder is optional. If exactly one `.xlsx` workbook is present, Pipeline 3 uses it as an ASIN/SKU reference for blank identifiers only. The expected mapping columns are `ASIN`, `SKU`, and optionally `Master SKU`.
+```text
+ASIN
+SKU
+Master SKU        optional
+```
 
-Run outputs:
+**Processing responsibility**
+
+- Discovers sales and inventory workbooks independently.
+- Supports sales-only or inventory-only runs by default.
+- Fails when both sales and inventory inputs are missing.
+- Fails on multiple sales or inventory files unless the matching allow-multiple flag is used.
+- Scans the first 20 rows to detect headers.
+- Preserves key identifiers as text.
+- Enriches blank ASIN or Model Number from unique mapping matches.
+- Warns for missing optional columns and unknown extra source columns.
+- Audits duplicates and keeps them by default.
+- Drops only exact normalized duplicate rows when `--dedupe-exact-rows` is enabled.
+
+**Outputs**
 
 ```text
 runs/<RUN_ID>/outputs/sales_inventory/Sales_Backend_Audit_<RUN_ID>.xlsx
 runs/<RUN_ID>/outputs/sales_inventory/Inventory_Backend_Audit_<RUN_ID>.xlsx
 runs/<RUN_ID>/outputs/sales_inventory/Sales_Inventory_Run_Summary_<RUN_ID>.xlsx
-```
 
-Latest outputs:
-
-```text
 data/processed/sales_inventory/latest/Sales_Backend_Audit_latest.xlsx
 data/processed/sales_inventory/latest/Inventory_Backend_Audit_latest.xlsx
 data/processed/sales_inventory/latest/Sales_Inventory_Run_Summary_latest.xlsx
 ```
 
-Pipeline 3 is backend-only. It does not create a team-facing workbook and does not calculate inventory-cover metrics.
-
-### Pipeline 4: Final Inventory Cover Calculation Engine
-
-Pipeline 4 reads the latest backend artifacts of Pipelines 1-3, builds a product-level universe (keyed by ASIN, falling back to Model Number / SKU), calculates inventory cover, and writes two professional workbooks. The visible team report contains Excel formulas in the calculation cells and also embeds cached calculated results, so it does not appear blank in Excel previewers or sessions that have not recalculated formulas yet. The team workbook also includes a hidden `Formula_Audit` sheet with the same formula view for traceability.
-
-Source latest files consumed (interface contract):
+Sales backend workbook sheets:
 
 ```text
-data/processed/po_items/latest/PO_Items_Backend_Audit_latest.xlsx        (sheet: PO_Items_Master)
-data/processed/b2b_dispatch/latest/B2B_Dispatch_Backend_Audit_latest.xlsx (sheet: B2B_Dispatch_Master)
-data/processed/sales_inventory/latest/Sales_Backend_Audit_latest.xlsx     (sheet: Sales_Master)
-data/processed/sales_inventory/latest/Inventory_Backend_Audit_latest.xlsx (sheet: Inventory_Master)
+Sales_Master
+Run_Summary
+File_Audit
+Validation_Issues
+Duplicates
+Mapping_Audit
+Processing_Guide
 ```
 
-Optional reference. If absent, the team workbook displays the configured default target (30 by default) instead of leaving the target column blank, and the backend audit records the missing-reference warning:
+Inventory backend workbook sheets:
 
 ```text
-data/reference/master_data/ASIN_Master.xlsx                               (sheet: ASIN_Master)
+Inventory_Master
+Run_Summary
+File_Audit
+Validation_Issues
+Duplicates
+Mapping_Audit
+Processing_Guide
 ```
 
-Output workbooks:
+Combined run summary workbook sheets:
+
+```text
+Run_Summary
+Source_Status
+Validation_Issues
+Mapping_Audit
+Processing_Guide
+```
+
+**Main commands**
+
+```bash
+python -m inventory_cover.cli run-sales-inventory \
+  --sales-input-dir data/incoming/sales \
+  --inventory-input-dir data/incoming/inventory \
+  --mapping-input-dir data/reference/sales_inventory_mapping
+```
+
+```bash
+python scripts/run_sales_inventory_pipeline.py \
+  --sales-input-dir data/incoming/sales \
+  --inventory-input-dir data/incoming/inventory \
+  --mapping-input-dir data/reference/sales_inventory_mapping
+```
+
+Useful options:
+
+```bash
+python scripts/run_sales_inventory_pipeline.py --require-sales
+python scripts/run_sales_inventory_pipeline.py --require-inventory
+python scripts/run_sales_inventory_pipeline.py --allow-multiple-sales-files
+python scripts/run_sales_inventory_pipeline.py --allow-multiple-inventory-files
+python scripts/run_sales_inventory_pipeline.py --dedupe-exact-rows
+python scripts/run_sales_inventory_pipeline.py --log-level DEBUG
+```
+
+### Pipeline 4 — Inventory Cover Calculation Engine
+
+**Purpose**
+
+Builds the final product-level inventory-cover report from the latest backend outputs of Pipelines 1, 2, and 3.
+
+**Inputs**
+
+Pipeline 4 consumes these latest artifacts:
+
+```text
+data/processed/po_items/latest/PO_Items_Backend_Audit_latest.xlsx        sheet: PO_Items_Master
+data/processed/b2b_dispatch/latest/B2B_Dispatch_Backend_Audit_latest.xlsx sheet: B2B_Dispatch_Master
+data/processed/sales_inventory/latest/Sales_Backend_Audit_latest.xlsx     sheet: Sales_Master
+data/processed/sales_inventory/latest/Inventory_Backend_Audit_latest.xlsx sheet: Inventory_Master
+```
+
+Optional reference:
+
+```text
+data/reference/master_data/ASIN_Master.xlsx                              sheet: ASIN_Master
+```
+
+If the ASIN master is absent or a product has no aligned target, the engine uses the configured default target DOH.
+
+**Processing responsibility**
+
+- Copies the exact backend workbooks consumed into `runs/<RUN_ID>/inputs/inventory_cover/`.
+- Builds a product universe keyed by ASIN, falling back to Model Number / SKU.
+- Aggregates sales units, sellable on-hand units, Amazon in-transit units, own in-transit units, and open PO quantity.
+- Applies ASIN master enrichment when available.
+- Calculates DRR, DOH, DOC, Target DOH, Gap to Target Units, Cover Bucket, and Cover Alert.
+- Writes a visible team workbook with formulas and cached calculated values.
+- Writes a backend audit workbook with source-row traceability, source summaries, validation issues, calculation audit, and run metadata.
+
+**Outputs**
 
 ```text
 runs/<RUN_ID>/outputs/inventory_cover/Inventory_Cover_Report_<RUN_ID>.xlsx
 runs/<RUN_ID>/outputs/inventory_cover/Inventory_Cover_Backend_Audit_<RUN_ID>.xlsx
+
 data/processed/inventory_cover/latest/Inventory_Cover_Report_latest.xlsx
 data/processed/inventory_cover/latest/Inventory_Cover_Backend_Audit_latest.xlsx
 ```
 
-Before running the full inventory-cover workflow, place source files here:
-
-```text
-data/incoming/po_items/                         multiple PO Items reports
-data/incoming/sales/                            Vendor Central Sales report(s)
-data/incoming/inventory/                        Vendor Central Inventory report(s)
-data/reference/sales_inventory_mapping/         optional mapping workbook
-```
-
-For the full Google Sheets B2B run shown below, B2B dispatch comes from the Google Sheets API. No local B2B Excel raw file is required.
-
-Team workbook sheets. The team-facing report intentionally omits backend-only diagnostic columns such as `Data Quality Flag`; those remain in the audit workbook. `Formula_Audit` is hidden by default and can be unhidden when formula traceability is needed:
+Team workbook sheets:
 
 ```text
 Inventory_Cover_Report
-Formula_Audit
+Formula_Audit        hidden by default
 Critical
 High_Risk
 Watch
@@ -245,44 +392,124 @@ Formula_Guide
 Run_Metadata
 ```
 
-Formula logic (engraved into the main report cells and `Formula_Audit`, all divide-by-zero safe):
-
-```text
-Sales Days              = computed from the latest Sales source period, capped to the configured window
-Daily Run Rate (DRR)    = Sales Units / Sales Days
-DOH                     = (Sellable On Hand Units + Amazon In-Transit Units) / DRR
-DOC                     = (Sellable On Hand Units + Amazon In-Transit Units + Own In-Transit Units + Open PO Quantity) / DRR
-Target DOH              = Aligned DOH Target if available else configured default target (30)
-Gap to Target Units     = MAX(Target DOH * DRR - (Sellable On Hand Units + Amazon In-Transit Units + Own In-Transit Units + Open PO Quantity), 0)
-Cover Bucket            = bucket assigned from DOC
-Cover Alert             = alert text assigned from Cover Bucket
-```
-
-When DRR is zero, `DOH` and `DOC` show `No Sales` instead of dividing by zero.
-
-Cover bucket thresholds (based on DOC):
-
-```text
-< 5 days      Critical      Immediate action
-5–15 days     High Risk     Urgent replenishment
-15–25 days    Watch         Plan replenishment
-25–30 days    Near Target   Monitor
-> 30 days     Healthy       No immediate action
-No DRR        No Sales      No sales in selected period
-```
-
-Blank numeric policy: blank `Sales Units`, `Sellable On Hand Units`, `Amazon In-Transit Units`, `Own In-Transit Units`, and `Open PO Quantity` are treated as zero for calculation only. Raw source values are preserved in the source backend workbooks and traced in the backend audit workbook.
-
-Products with no sales row still keep the latest selected sales period in backend/audit context when a sales source exists. They remain classified as `No Sales` because DRR is zero.
-
-Run the engine on the latest source outputs:
+**Main commands**
 
 ```bash
 python -m inventory_cover.cli run-inventory-cover
 python scripts/run_inventory_cover_pipeline.py
 ```
 
-Run the entire project end-to-end (all source pipelines, then the engine):
+Useful options:
+
+```bash
+python -m inventory_cover.cli run-inventory-cover --sales-window-days 30
+python -m inventory_cover.cli run-inventory-cover --default-target-doh 30
+python -m inventory_cover.cli run-inventory-cover --asin-master-path data/reference/master_data/ASIN_Master.xlsx
+python -m inventory_cover.cli run-inventory-cover --strict-freshness
+python -m inventory_cover.cli run-inventory-cover --blank-numeric-policy zero_for_calculation
+```
+
+## Inventory Cover Logic
+
+Pipeline 4 calculates the following report fields:
+
+| Field | Logic |
+| --- | --- |
+| Sales Days | Computed from the latest Sales source period and capped to the configured sales window. |
+| Daily Run Rate (DRR) | `Sales Units / Sales Days`. |
+| DOH | `(Sellable On Hand Units + Amazon In-Transit Units) / DRR`. |
+| DOC | `(Sellable On Hand Units + Amazon In-Transit Units + Own In-Transit Units + Open PO Quantity) / DRR`. |
+| Target DOH | Aligned DOH Target when available; otherwise the configured default target. |
+| Gap to Target Units | `MAX(Target DOH * DRR - total supply units, 0)`. |
+| Cover Bucket | Bucket assigned from DOC. |
+| Cover Alert | Operational alert text assigned from Cover Bucket. |
+
+The formula cells are divide-by-zero safe. When DRR is zero, DOH and DOC show `No Sales`.
+
+Cover bucket thresholds:
+
+```text
+DOC < 5          Critical       Immediate action
+5 <= DOC < 15    High Risk      Urgent replenishment
+15 <= DOC < 25   Watch          Plan replenishment
+25 <= DOC <= 30  Near Target    Monitor
+DOC > 30         Healthy        No immediate action
+No DRR           No Sales       No sales in selected period
+```
+
+Blank numeric policy:
+
+```text
+Sales Units
+Sellable On Hand Units
+Amazon In-Transit Units
+Own In-Transit Units
+Open PO Quantity
+```
+
+Blank values in these columns are treated as zero for calculation only. Raw source values remain preserved in the source backend workbooks and are traceable in the backend audit workbook.
+
+Products with no sales row still retain the latest selected sales period in backend/audit context when a sales source exists. They remain classified as `No Sales` because DRR is zero.
+
+## Running the System
+
+### Install
+
+```bash
+python -m pip install -e .
+```
+
+Development install:
+
+```bash
+python -m pip install -e ".[dev]"
+```
+
+### Test
+
+```bash
+python -m pytest
+```
+
+### List CLI commands
+
+```bash
+python -m inventory_cover.cli list-pipelines
+```
+
+### Run source pipelines only
+
+Sequential:
+
+```bash
+python -m inventory_cover.cli run-source-pipelines
+python scripts/run_source_pipelines.py
+```
+
+Parallel:
+
+```bash
+python -m inventory_cover.cli run-source-pipelines --parallel
+python scripts/run_source_pipelines.py --parallel
+```
+
+Parallel mode isolates run folders under:
+
+```text
+runs/source_pipelines/po_items/
+runs/source_pipelines/b2b_dispatch/
+runs/source_pipelines/sales_inventory/
+```
+
+### Run the final calculation engine only
+
+```bash
+python -m inventory_cover.cli run-inventory-cover
+```
+
+### Run the full workflow
+
+Use this when the source files are already in the expected incoming folders.
 
 PowerShell / Windows:
 
@@ -299,7 +526,7 @@ python -m inventory_cover.cli run-full-inventory-cover `
   --allow-multiple-sales-files `
   --allow-multiple-inventory-files `
   --b2b-source google-sheets `
-  --b2b-google-spreadsheet-id <B2B_GOOGLE_SPREADSHEET_ID> `
+  --b2b-google-spreadsheet-id <google-spreadsheet-id> `
   --b2b-google-credentials-path secrets/google_oauth/credentials.json `
   --b2b-google-token-path secrets/google_oauth/token.json `
   --b2b-as-of-date 2026-07-02 `
@@ -310,59 +537,64 @@ python -m inventory_cover.cli run-full-inventory-cover `
   --log-level INFO
 ```
 
-Equivalent single-line CLI:
+Equivalent single-line command:
 
 ```bash
-python -m inventory_cover.cli run-full-inventory-cover --po-input-dir data/incoming/po_items --po-min-files 2 --po-max-files 10 --sales-input-dir data/incoming/sales --inventory-input-dir data/incoming/inventory --mapping-input-dir data/reference/sales_inventory_mapping --require-sales --require-inventory --allow-multiple-sales-files --allow-multiple-inventory-files --b2b-source google-sheets --b2b-google-spreadsheet-id <B2B_GOOGLE_SPREADSHEET_ID> --b2b-google-credentials-path secrets/google_oauth/credentials.json --b2b-google-token-path secrets/google_oauth/token.json --b2b-as-of-date 2026-07-02 --b2b-lookback-days 2 --sales-window-days 30 --default-target-doh 30 --min-free-gb 1 --log-level INFO
+python -m inventory_cover.cli run-full-inventory-cover --po-input-dir data/incoming/po_items --po-min-files 2 --po-max-files 10 --sales-input-dir data/incoming/sales --inventory-input-dir data/incoming/inventory --mapping-input-dir data/reference/sales_inventory_mapping --require-sales --require-inventory --allow-multiple-sales-files --allow-multiple-inventory-files --b2b-source google-sheets --b2b-google-spreadsheet-id <google-spreadsheet-id> --b2b-google-credentials-path secrets/google_oauth/credentials.json --b2b-google-token-path secrets/google_oauth/token.json --b2b-as-of-date 2026-07-02 --b2b-lookback-days 2 --sales-window-days 30 --default-target-doh 30 --min-free-gb 1 --log-level INFO
 ```
 
-## Automated Email Delivery
+Source-failure behavior for the full command:
 
-The engine can optionally email the run-specific team workbook after Pipeline 4 completes successfully. Email delivery is an explicit final layer: it does not change calculations, source artifacts, workbook formulas, sheet names, or latest-copy behavior. No email is sent unless `--send-email` is provided.
-
-Only the team-facing workbook is attached by default:
-
-```text
-runs/<RUN_ID>/outputs/inventory_cover/Inventory_Cover_Report_<RUN_ID>.xlsx
+```bash
+python -m inventory_cover.cli run-full-inventory-cover --fail-fast
+python -m inventory_cover.cli run-full-inventory-cover --continue-on-source-warning
+python -m inventory_cover.cli run-full-inventory-cover --skip-source-pipelines
 ```
 
-Create a local `.env` file from `.env.example` and keep it private. Never commit `.env` or real SMTP credentials.
+### Stage latest source files
 
-Required email settings:
+This helper copies explicitly selected workbooks into the incoming folders before running pipelines.
 
-```text
-SMTP_HOST=
-SMTP_PORT=
-SMTP_USERNAME=
-SMTP_PASSWORD=
-SMTP_FROM=
-SMTP_USE_TLS=true
-SMTP_USE_SSL=false
-SMTP_TIMEOUT_SECONDS=30
-
-REPORT_EMAIL_TO=
-REPORT_EMAIL_CC=
-REPORT_EMAIL_BCC=
-REPORT_EMAIL_REPLY_TO=
-REPORT_EMAIL_SUBJECT_PREFIX=Inventory Cover Report
+```bash
+python -m inventory_cover.cli stage-latest-inputs \
+  --po-source <po-workbook-1.xlsx> <po-workbook-2.xlsx> \
+  --b2b-source <b2b-dispatch-workbook.xlsx> \
+  --sales-source <sales-workbook.xlsx> \
+  --inventory-source <inventory-workbook.xlsx>
 ```
 
-The automated email subject is intentionally concise and date-driven. By default it follows:
+The command removes existing `.xlsx` files in the destination folders by default. Use `--keep-backups` to keep removed files under the configured backup root.
 
-```text
-Inventory Cover Report - <report date>
-```
+## Configuration
 
-The email body is a short professional note that references the report period, sales window, inventory report date, and B2B dispatch window from the generated run artifacts.
+Configuration is read from process environment variables and, where implemented, from a local `.env` file. Keep all real values outside Git.
 
-Example `.env` with placeholders only:
+### B2B Google Sheets
 
 ```text
 B2B_GOOGLE_SHEETS_ENABLED=false
 B2B_GOOGLE_SPREADSHEET_ID=<google-spreadsheet-id>
 B2B_GOOGLE_CREDENTIALS_PATH=secrets/google_oauth/credentials.json
 B2B_GOOGLE_TOKEN_PATH=secrets/google_oauth/token.json
+```
 
+Google Sheets mode uses a Desktop OAuth client and readonly Sheets scope:
+
+```text
+https://www.googleapis.com/auth/spreadsheets.readonly
+```
+
+The first successful OAuth run writes:
+
+```text
+secrets/google_oauth/token.json
+```
+
+Treat both the OAuth client JSON and token JSON as secrets.
+
+### Email Delivery
+
+```text
 SMTP_HOST=smtp.example.com
 SMTP_PORT=587
 SMTP_USERNAME=<smtp-username>
@@ -377,82 +609,18 @@ REPORT_EMAIL_CC=
 REPORT_EMAIL_BCC=
 REPORT_EMAIL_REPLY_TO=
 REPORT_EMAIL_SUBJECT_PREFIX=Inventory Cover Report
+
+INVENTORY_DASHBOARD_URL=<streamlit-dashboard-url>
 ```
 
-Dry-run the email layer without connecting to SMTP:
+`INVENTORY_DASHBOARD_URL` is optional. When set, the email body includes the dashboard link while keeping the Excel workbook as the official working report.
 
-```bash
-python -m inventory_cover.cli run-inventory-cover --send-email --email-dry-run
-python -m inventory_cover.cli run-full-inventory-cover --send-email --email-dry-run
-```
-
-Send through SMTP after a successful run:
-
-```bash
-python -m inventory_cover.cli run-inventory-cover --send-email
-python -m inventory_cover.cli run-full-inventory-cover --send-email
-```
-
-Gmail and some hosted mail providers usually require an app password or SMTP-specific credential instead of the normal account password. Use the provider's current SMTP host, port, and TLS/SSL guidance.
-
-Each attempted send writes traceability artifacts under the Pipeline 4 run folder:
+### Google Drive Upload
 
 ```text
-runs/<RUN_ID>/notifications/email_delivery.json
-runs/<RUN_ID>/logs/email_delivery.log
-```
-
-The audit JSON records the run ID, recipients, sanitized SMTP settings, subject, attachment path, report context dates, timestamps, dry-run status, and any sanitized error. It never records SMTP passwords.
-
-Troubleshooting:
-
-| Symptom | Likely cause | Action |
-| --- | --- | --- |
-| `SMTP_HOST is required` | `.env` missing or incomplete | Set `SMTP_HOST` in `.env` or environment. |
-| `SMTP_PORT must be an integer` | Invalid port value | Use a numeric port such as `587` or `465`. |
-| `SMTP_USE_TLS and SMTP_USE_SSL cannot both be true` | Conflicting security mode | Use STARTTLS or SSL, not both. |
-| `SMTP_PASSWORD is required for network email delivery` | Real send requested without password | Add the SMTP password or app password outside Git. |
-| `SMTP_AUTHENTICATION_FAILED` | Bad username/password or provider policy | Verify credentials, app-password setup, and sender account. |
-| `SMTP_RECIPIENT_REJECTED` | Recipient blocked or malformed | Check `REPORT_EMAIL_TO`, `REPORT_EMAIL_CC`, and `REPORT_EMAIL_BCC`. |
-| `Attachment does not exist` | Report generation did not produce the run workbook | Inspect the Pipeline 4 output path and run log. |
-
-## Google Drive + Streamlit Dashboard Deployment
-
-Google Drive is used as the handoff layer between the local reporting pipeline and Streamlit Community Cloud. The local pipeline still generates the official Excel report exactly as before. When Drive upload is enabled, the latest report is uploaded or replaced in a private Drive folder. The Streamlit dashboard then reads that latest workbook from Drive at runtime.
-
-Streamlit Community Cloud cannot read files that exist only on your laptop, including `data/processed/...` outputs. Do not commit generated reports or raw business files to solve that problem. Upload the official latest workbook to Drive instead.
-
-The Drive folder for this dashboard is:
-
-```text
-159xM64Uuiat-NEA8sFmkRNdj7nCGlIrr
-```
-
-### Local Google Drive Setup
-
-1. In Google Cloud, enable the Google Drive API for the project.
-2. Create a service account for the Streamlit dashboard reader.
-3. Create and download a service account JSON key.
-4. Save the key locally at:
-
-```text
-secrets/google_drive/service_account.json
-```
-
-5. Open the Drive folder and share it with the service account email as Editor.
-6. Keep the folder restricted/private. Share it only with the service account and required human users.
-7. Never commit `.env`, `.streamlit/secrets.toml`, service account JSON, Google OAuth credentials, token files, generated Excel reports, raw inputs, logs, or run folders.
-
-For a folder in **My Drive**, use OAuth user upload mode for the local pipeline. Google Drive service accounts do not have storage quota and cannot create new files in a user's My Drive folder, even when the folder is shared with them. The service account can still be used by Streamlit to read the uploaded workbook.
-
-For a Google Workspace **Shared Drive**, service-account upload mode can be used if the service account has the required Shared Drive permissions.
-
-Create or update the local `.env` with placeholders or private values outside Git:
-
-```text
-GDRIVE_ENABLED=true
+GDRIVE_ENABLED=false
 GDRIVE_AUTH_MODE=oauth_user
-GDRIVE_FOLDER_ID=159xM64Uuiat-NEA8sFmkRNdj7nCGlIrr
+GDRIVE_FOLDER_ID=<google-drive-folder-id>
 GDRIVE_SERVICE_ACCOUNT_JSON_PATH=secrets/google_drive/service_account.json
 GDRIVE_SERVICE_ACCOUNT_JSON=
 GDRIVE_OAUTH_CREDENTIALS_PATH=secrets/google_oauth/credentials.json
@@ -461,46 +629,32 @@ GDRIVE_REPORT_FILE_NAME=Inventory_Cover_Report_latest.xlsx
 GDRIVE_AUDIT_FILE_NAME=Inventory_Cover_Backend_Audit_latest.xlsx
 GDRIVE_UPLOAD_AUDIT=true
 GDRIVE_FAIL_ON_UPLOAD_ERROR=false
-INVENTORY_DASHBOARD_URL=<streamlit-dashboard-url>
 ```
 
-`GDRIVE_ENABLED=false` is the default. When disabled, no Drive service is built and the backend pipeline continues to work locally. `GDRIVE_AUTH_MODE=service_account` uses the service-account JSON content/path and is appropriate for Shared Drive uploads. `GDRIVE_AUTH_MODE=oauth_user` uses a local OAuth Desktop client and writes a Drive upload token to `GDRIVE_OAUTH_TOKEN_PATH`; the first run opens a browser consent flow. When `GDRIVE_FAIL_ON_UPLOAD_ERROR=false`, report generation remains successful even if Drive upload fails; a Drive upload audit is written under the run folder. Set `GDRIVE_FAIL_ON_UPLOAD_ERROR=true` only when the run must fail on upload errors.
+Behavior:
 
-Run the complete pipeline and upload the latest report after Pipeline 4 succeeds:
+- `GDRIVE_ENABLED=false` is the safe local default. When disabled, no Drive upload is attempted.
+- `GDRIVE_AUTH_MODE=oauth_user` uses a local OAuth Desktop client and token.
+- `GDRIVE_AUTH_MODE=service_account` uses service-account JSON content/path.
+- Use OAuth user mode for upload to a folder in a user's My Drive.
+- Use service-account mode for Shared Drive upload only when the service account has the required Shared Drive permissions.
+- When `GDRIVE_FAIL_ON_UPLOAD_ERROR=false`, report generation remains successful even if Drive upload fails; the upload failure is audited.
 
-```bash
-python -m inventory_cover.cli run-full-inventory-cover --b2b-source google-sheets
-```
+### Streamlit Dashboard
 
-A dry-run email command still works as an optional email-layer test and preserves the Excel attachment behavior:
-
-```bash
-python -m inventory_cover.cli run-full-inventory-cover --b2b-source google-sheets --send-email --email-dry-run
-```
-
-After a successful Drive upload, confirm these stable filenames are present in the Drive folder:
+For local dashboard development, copy:
 
 ```text
-Inventory_Cover_Report_latest.xlsx
-Inventory_Cover_Backend_Audit_latest.xlsx
+.streamlit/secrets.toml.example
 ```
 
-The Drive upload writes:
+to:
 
 ```text
-runs/<RUN_ID>/notifications/google_drive_upload.json
-runs/<RUN_ID>/logs/google_drive_upload.log
+.streamlit/secrets.toml
 ```
 
-### Streamlit Community Cloud Setup
-
-Deploy this repository in Streamlit Community Cloud and select this entrypoint:
-
-```text
-streamlit_app.py
-```
-
-Configure app secrets in Streamlit Cloud's Advanced settings. For local dashboard development, copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and keep it private.
+Required Streamlit secrets:
 
 ```toml
 APP_PASSWORD = "<dashboard-password>"
@@ -520,149 +674,44 @@ auth_provider_x509_cert_url = "https://www.googleapis.com/oauth2/v1/certs"
 client_x509_cert_url = "https://www.googleapis.com/robot/v1/metadata/x509/<service-account-email>"
 ```
 
-The dashboard is password-protected and read-only. It downloads `Inventory_Cover_Report_latest.xlsx` from Google Drive, reads the workbook in memory, shows Drive modified time and file metadata, renders KPIs, risk buckets, priority rows, filters, charts, no-sales rows, audit fields when available, and provides an Excel download of the official workbook.
-
-The final dashboard updates by reading the latest file from Google Drive. It does not update from local generated files. Use the Refresh button to bypass the Streamlit cache after a new upload.
-
-To include the dashboard link in automated email, set:
+Dashboard entrypoint:
 
 ```text
-INVENTORY_DASHBOARD_URL=<streamlit-dashboard-url>
+streamlit_app.py
 ```
 
-When this value is unset, email body behavior remains effectively unchanged. When it is set, the email includes the dashboard URL and notes that the attached Excel workbook remains the official working report.
+## Inputs and Outputs
 
-Troubleshooting:
-
-| Symptom | Likely cause | Action |
-| --- | --- | --- |
-| `GDRIVE_SERVICE_ACCOUNT_FILE_MISSING` | Local key path is wrong or absent | Save the key at `secrets/google_drive/service_account.json` or set `GDRIVE_SERVICE_ACCOUNT_JSON_PATH`. |
-| `GDRIVE_ACCESS_DENIED` | Folder is not shared with the service account | Share the Drive folder with the service account email as Editor. |
-| `GDRIVE_STORAGE_QUOTA_EXCEEDED` | Service account is trying to create files in My Drive | Use `GDRIVE_AUTH_MODE=oauth_user`, or move the folder to a Shared Drive. |
-| `GDRIVE_REPORT_FILE_MISSING` | Dashboard cannot find the stable latest filename | Run the local pipeline with Drive upload enabled and verify the filename in Drive. |
-| Dashboard password error | `APP_PASSWORD` is missing | Add `APP_PASSWORD` to Streamlit secrets. |
-| Invalid workbook error | Drive file is not the official Excel report | Upload `Inventory_Cover_Report_latest.xlsx` generated by Pipeline 4. |
-| Dashboard shows older data | Streamlit cache has not refreshed or upload failed | Press Refresh and inspect `google_drive_upload.json`. |
-
-Source-failure behaviour for the full command is configurable:
-
-```bash
-python -m inventory_cover.cli run-full-inventory-cover --fail-fast
-python -m inventory_cover.cli run-full-inventory-cover --continue-on-source-warning
-python -m inventory_cover.cli run-full-inventory-cover --skip-source-pipelines
-```
-
-Useful engine options:
-
-```bash
-python -m inventory_cover.cli run-inventory-cover --sales-window-days 30
-python -m inventory_cover.cli run-inventory-cover --default-target-doh 30
-python -m inventory_cover.cli run-inventory-cover --asin-master-path data/reference/master_data/ASIN_Master.xlsx
-python -m inventory_cover.cli run-inventory-cover --strict-freshness
-python -m inventory_cover.cli run-inventory-cover --blank-numeric-policy zero_for_calculation
-```
-
-What the report does and does not do: it is a cover snapshot that prioritises replenishment and escalation from the latest available source data. It does not forecast demand, create purchase orders automatically, model lead times, or set pricing.
-
-## Commands
-
-List available pipelines:
-
-```bash
-python -m inventory_cover.cli list-pipelines
-```
-
-Run all source pipelines from one centralized command:
-
-```bash
-python -m inventory_cover.cli run-source-pipelines
-python scripts/run_source_pipelines.py
-```
-
-Run all source pipelines in parallel:
-
-```bash
-python -m inventory_cover.cli run-source-pipelines --parallel
-python scripts/run_source_pipelines.py --parallel
-```
-
-Parallel mode isolates run folders under:
+### Expected input locations
 
 ```text
-runs/source_pipelines/po_items/
-runs/source_pipelines/b2b_dispatch/
-runs/source_pipelines/sales_inventory/
+data/incoming/po_items/                         PO Items exports
+data/incoming/b2b_dispatch/                     B2B Dispatch Tracker workbook, Excel mode only
+data/incoming/sales/                            Vendor Central Sales export(s)
+data/incoming/inventory/                        Vendor Central Inventory export(s)
+data/reference/sales_inventory_mapping/         Optional ASIN/SKU mapping workbook
+data/reference/master_data/ASIN_Master.xlsx     Optional ASIN master for Pipeline 4
 ```
 
-This avoids metadata filename collisions while still refreshing the normal latest processed outputs.
+For full runs with `--b2b-source google-sheets`, no local B2B dispatch workbook is required.
 
-Pipeline 1:
+### Latest output locations
 
-```bash
-python -m inventory_cover.cli run-po-items --input-dir data/incoming/po_items
-python scripts/run_po_items_pipeline.py --input-dir data/incoming/po_items
+```text
+data/processed/po_items/latest/PO_Items_Team_Workbook_latest.xlsx
+data/processed/po_items/latest/PO_Items_Backend_Audit_latest.xlsx
+
+data/processed/b2b_dispatch/latest/B2B_Dispatch_Backend_Audit_latest.xlsx
+
+data/processed/sales_inventory/latest/Sales_Backend_Audit_latest.xlsx
+data/processed/sales_inventory/latest/Inventory_Backend_Audit_latest.xlsx
+data/processed/sales_inventory/latest/Sales_Inventory_Run_Summary_latest.xlsx
+
+data/processed/inventory_cover/latest/Inventory_Cover_Report_latest.xlsx
+data/processed/inventory_cover/latest/Inventory_Cover_Backend_Audit_latest.xlsx
 ```
 
-Pipeline 2:
-
-```bash
-python -m inventory_cover.cli run-b2b-dispatch --input-dir data/incoming/b2b_dispatch
-python scripts/run_b2b_dispatch_pipeline.py --input-dir data/incoming/b2b_dispatch
-python -m inventory_cover.cli run-b2b-dispatch --source google-sheets --b2b-as-of-date 2026-06-30 --b2b-lookback-days 2
-python scripts/run_b2b_dispatch_pipeline.py --source google-sheets
-```
-
-Pipeline 3:
-
-```bash
-python -m inventory_cover.cli run-sales-inventory \
-  --sales-input-dir data/incoming/sales \
-  --inventory-input-dir data/incoming/inventory \
-  --mapping-input-dir data/reference/sales_inventory_mapping
-```
-
-```bash
-python scripts/run_sales_inventory_pipeline.py \
-  --sales-input-dir data/incoming/sales \
-  --inventory-input-dir data/incoming/inventory \
-  --mapping-input-dir data/reference/sales_inventory_mapping
-```
-
-Useful Pipeline 3 options:
-
-```bash
-python scripts/run_sales_inventory_pipeline.py --require-sales
-python scripts/run_sales_inventory_pipeline.py --require-inventory
-python scripts/run_sales_inventory_pipeline.py --allow-multiple-sales-files
-python scripts/run_sales_inventory_pipeline.py --allow-multiple-inventory-files
-python scripts/run_sales_inventory_pipeline.py --dedupe-exact-rows
-python scripts/run_sales_inventory_pipeline.py --log-level DEBUG
-```
-
-Useful centralized options:
-
-```bash
-python -m inventory_cover.cli run-source-pipelines --min-free-gb 2
-python -m inventory_cover.cli run-source-pipelines --parallel --min-free-gb 2
-python -m inventory_cover.cli run-source-pipelines --skip-po-items
-python -m inventory_cover.cli run-source-pipelines --skip-b2b-dispatch
-python -m inventory_cover.cli run-source-pipelines --skip-sales-inventory
-python -m inventory_cover.cli run-source-pipelines --fail-fast
-python -m inventory_cover.cli run-source-pipelines --dedupe-exact-rows
-```
-
-The centralized command also accepts source-specific paths and options:
-
-```bash
-python -m inventory_cover.cli run-source-pipelines \
-  --po-input-dir data/incoming/po_items \
-  --b2b-input-dir data/incoming/b2b_dispatch \
-  --sales-input-dir data/incoming/sales \
-  --inventory-input-dir data/incoming/inventory \
-  --mapping-input-dir data/reference/sales_inventory_mapping
-```
-
-## Run Folder Pattern
+### Run folder pattern
 
 Every pipeline creates a timestamped run folder:
 
@@ -670,7 +719,17 @@ Every pipeline creates a timestamped run folder:
 runs/<RUN_ID_YYYYMMDD_HHMMSS>/
 ```
 
-Pipeline 3 creates:
+Common run artifacts:
+
+```text
+runs/<RUN_ID>/inputs/
+runs/<RUN_ID>/outputs/
+runs/<RUN_ID>/logs/
+runs/<RUN_ID>/metadata/run_metadata.json
+runs/<RUN_ID>/validation/
+```
+
+Pipeline-specific examples:
 
 ```text
 runs/<RUN_ID>/inputs/sales_inventory/sales/
@@ -678,198 +737,214 @@ runs/<RUN_ID>/inputs/sales_inventory/inventory/
 runs/<RUN_ID>/inputs/sales_inventory/mapping/
 runs/<RUN_ID>/outputs/sales_inventory/
 runs/<RUN_ID>/logs/sales_inventory_pipeline.log
-runs/<RUN_ID>/metadata/run_metadata.json
 runs/<RUN_ID>/validation/sales_inventory_validation_issues.json
 runs/<RUN_ID>/validation/sales_inventory_duplicates.json
-```
 
-Pipeline 4 creates:
-
-```text
 runs/<RUN_ID>/inputs/inventory_cover/
 runs/<RUN_ID>/outputs/inventory_cover/
 runs/<RUN_ID>/logs/inventory_cover_pipeline.log
-runs/<RUN_ID>/metadata/run_metadata.json
 runs/<RUN_ID>/validation/inventory_cover_validation_issues.json
 ```
 
-The exact source backend workbooks consumed by Pipeline 4 are copied into `runs/<RUN_ID>/inputs/inventory_cover/` for traceability.
+Raw input workbooks are copied into run folders. Original source workbooks are not mutated.
 
-Raw input workbooks are copied into the run folder. Original source workbooks are not mutated.
+## Validation and Traceability
 
-## Pipeline 3 Expected Columns
+Validation is conservative. Structural failures stop a pipeline. Non-critical source drift is recorded as warnings where the pipeline can still produce a usable artifact.
 
-Expected sales columns:
+Examples of hard failures:
 
-```text
-ASIN
-Child Vendor Code
-Product Title
-Brand Code
-Brand
-Category
-Subcategory
-Parent ASIN
-UPC
-EAN
-ISBN
-Model Number
-Store Code
-MSRP
-Binding
-Colour
-Release Date
-Replenishment Code
-Shipped Revenue
-Shipped COGS
-Shipped Units
-Customer Returns
-Confirmed Units
-Sales Discount
-Contra-COGS
-Net PPM %
-ASIN Confirmation %
-```
+- Missing required input folder where the source is required.
+- No PO Items files.
+- PO Items file count below `--min-files` unless `--allow-single-file` is used.
+- PO Items file count above `--max-files` unless `--allow-more-than-max-files` is used.
+- Multiple B2B Excel files unless `--allow-multiple-files` is used.
+- No B2B target sheets found.
+- B2B target sheet missing or failed header/date validation unless explicitly allowed.
+- Sales and Inventory both missing.
+- Multiple sales or inventory files unless the matching allow-multiple flag is used.
+- Stale sales or inventory source under Pipeline 4 when `--strict-freshness` is used.
 
-Expected inventory columns:
+Examples of warnings:
+
+- Non-standard PO Items file names.
+- Missing optional Vendor Central export columns.
+- Unknown extra Vendor Central source columns.
+- Duplicate rows kept because deduplication is disabled.
+- Optional ASIN master missing or unmatched.
+- No B2B dispatch rows in the latest lookback window.
+- Latest workbook copy cannot be replaced because the file is open.
+
+Traceability artifacts include:
 
 ```text
-ASIN
-Child Vendor Code
-Product Title
-Brand Code
-Brand
-Category
-Subcategory
-Parent ASIN
-UPC
-EAN
-ISBN
-Model Number
-Store Code
-MSRP
-Binding
-Colour
-Release Date
-Replenishment Code
-Vendor Confirmation %
-Net Received
-Net Received Units
-Open Purchase Order Quantity
-Receive Fill %
-Overall Vendor Lead Time (days)
-Aged 90+ Days Sellable Inventory
-Aged 90+ Days Sellable Units
-Sellable On-Hand Inventory
-Sellable On Hand Units
-Unsellable On-Hand Inventory
-Unsellable On-Hand Units
-Confirmed Units
-Sales Discount
-Contra-COGS
-In Transit Quantity
-Sellable In Transit Units
-Unsellable In Transit Units
-```
-
-## Validation Philosophy
-
-Validation is intentionally gentle. Critical structural failures stop the run, but harmless Amazon export changes are warned and preserved where possible.
-
-Pipeline 3:
-
-- Scans the first 20 rows for headers instead of hardcoding a header row.
-- Ignores temporary Excel files beginning with `~$`.
-- Processes sales-only or inventory-only runs by default when one source is missing.
-- Fails when both sources are missing.
-- Fails on multiple files in one source folder unless the matching allow-multiple flag is passed.
-- Warns for missing expected optional columns.
-- Logs unknown extra source columns and ignores them.
-- Preserves ASIN, UPC, EAN, ISBN, Model Number, and Child Vendor Code as text.
-- Keeps rows with ASIN.
-- Fills blank Model Number from ASIN when a unique mapping exists.
-- Fills blank ASIN from Model Number/SKU when a unique mapping exists.
-- Keeps rows without ASIN when Model Number and Product Title are present and no unique mapping exists.
-- Rejects only rows where ASIN, Model Number, and Product Title are all blank.
-- Parses most numeric blanks as blank, not zero.
-- Defaults blank inventory stock/in-transit fields to zero for `Sellable On-Hand Inventory`, `Sellable On Hand Units`, `In Transit Quantity`, `Sellable In Transit Units`, and `Unsellable In Transit Units`.
-- Audits duplicates and keeps them by default.
-- Drops only exact normalized duplicate rows when `--dedupe-exact-rows` is enabled.
-
-## Output Workbooks
-
-Pipeline 3 Sales backend workbook sheets:
-
-```text
-Sales_Master
 Run_Summary
 File_Audit
+Sheet_Audit
 Validation_Issues
 Duplicates
 Mapping_Audit
 Processing_Guide
+Source_Summary
+Source_Row_Trace
+Calculation_Audit
+Run_Metadata
+runs/<RUN_ID>/metadata/run_metadata.json
+runs/<RUN_ID>/validation/*.json
+runs/<RUN_ID>/logs/*.log
 ```
 
-Pipeline 3 Inventory backend workbook sheets:
+Pipeline 4 copies the exact source backend workbooks it consumed into `runs/<RUN_ID>/inputs/inventory_cover/`.
+
+## Email Delivery
+
+Email delivery is optional and explicit. No email is sent unless `--send-email` is provided.
+
+Dry-run without SMTP delivery:
+
+```bash
+python -m inventory_cover.cli run-inventory-cover --send-email --email-dry-run
+python -m inventory_cover.cli run-full-inventory-cover --send-email --email-dry-run
+```
+
+Send through SMTP:
+
+```bash
+python -m inventory_cover.cli run-inventory-cover --send-email
+python -m inventory_cover.cli run-full-inventory-cover --send-email
+```
+
+Only the run-specific team workbook is attached by default:
 
 ```text
-Inventory_Master
-Run_Summary
-File_Audit
-Validation_Issues
-Duplicates
-Mapping_Audit
-Processing_Guide
+runs/<RUN_ID>/outputs/inventory_cover/Inventory_Cover_Report_<RUN_ID>.xlsx
 ```
 
-The `Mapping_Audit` sheet records the optional ASIN/SKU mapping workbook that was loaded, how many rows were usable, and whether any ambiguous keys were skipped.
+Each email attempt writes:
 
-The `Processing_Guide` sheet explains what the workbook is, which raw report was processed, where the raw input was copied, how headers were detected, how identifiers may be enriched from mapping, how dates and numbers were parsed, how rows and duplicates were handled, and how the future calculation engine will consume the artifact.
+```text
+runs/<RUN_ID>/notifications/email_delivery.json
+runs/<RUN_ID>/logs/email_delivery.log
+```
 
-## Tests
+The audit JSON records sanitized SMTP settings and does not record SMTP passwords.
 
-Install or refresh local dependencies after pulling dependency changes:
+## Google Drive and Streamlit Dashboard
+
+Google Drive is a handoff layer between the local pipeline and the dashboard. The local pipeline remains the producer of the official Excel report.
+
+When Drive upload is enabled, the latest workbook is uploaded or replaced in the configured private Drive folder. If `GDRIVE_UPLOAD_AUDIT=true`, the backend audit workbook is uploaded as well.
+
+Expected stable Drive filenames:
+
+```text
+Inventory_Cover_Report_latest.xlsx
+Inventory_Cover_Backend_Audit_latest.xlsx
+```
+
+Drive upload audit artifacts:
+
+```text
+runs/<RUN_ID>/notifications/google_drive_upload.json
+runs/<RUN_ID>/logs/google_drive_upload.log
+```
+
+The Streamlit dashboard:
+
+- reads `Inventory_Cover_Report_latest.xlsx` from Google Drive;
+- is password-protected;
+- is read-only;
+- displays Drive modified time and file metadata;
+- renders KPIs, risk buckets, priority rows, filters, charts, no-sales rows, and available audit fields;
+- provides a download of the official Excel workbook;
+- does not read local `data/processed/...` files when deployed on Streamlit Community Cloud.
+
+Do not commit generated reports or raw business files to make the dashboard work. Upload the official latest workbook to Drive instead.
+
+## Testing
+
+Install development dependencies:
 
 ```bash
 python -m pip install -e ".[dev]"
 ```
 
-Run:
+Run tests:
 
 ```bash
 python -m pytest
 ```
 
-The tests create synthetic Excel fixtures and do not depend on private business files.
+The tests use synthetic Excel fixtures and do not depend on private business files.
 
-## Git Hygiene
+## Git Hygiene and Secrets
 
-Business inputs and generated artifacts are intentionally ignored:
+Do not commit:
 
 ```text
+.env
+.env.*
+.streamlit/secrets.toml
+secrets/
+credentials.json
+token.json
+*.oauth.json
+
 data/incoming/
 data/reference/
 data/processed/
+data/archive/
 runs/
 logs/
 context_dumps/
+
 *.xlsx
 *.xls
 *.xlsm
 *.log
-.env
-.streamlit/secrets.toml
-secrets/
+~$*
 ```
 
-Do not commit raw business Excel files, generated reports, service account JSON, OAuth credentials, token files, or local Streamlit secrets.
+Operational rules:
 
-## Context Dump
+- Keep SMTP credentials, OAuth credentials, OAuth tokens, service-account JSON, Streamlit secrets, Drive folder IDs, spreadsheet IDs, and generated business files outside Git.
+- Use placeholders in documentation and examples.
+- Rotate secrets immediately if they are pasted into a prompt, committed to Git, sent over chat, or included in a context dump.
+- The context used to prepare this README contained credential-bearing material, including service-account/private-key and OAuth token material. Treat those exposed credentials as compromised and rotate them before production use.
 
-To create a pasteable project context file for review:
+## Operational Notes
+
+This system is a reporting engine. It produces an inventory-cover snapshot from the latest available source artifacts.
+
+It does not:
+
+- forecast demand;
+- create purchase orders automatically;
+- model lead times;
+- make pricing decisions;
+- update Shopify, Amazon Vendor Central, Google Sheets, or any ERP system;
+- replace source-of-truth business systems.
+
+Operational discipline:
+
+- Close latest Excel files before rerunning if latest-copy replacement fails.
+- Treat `data/processed/.../latest/` as the stable interface layer.
+- Treat `runs/<RUN_ID>/` as the audit trail.
+- Review `Validation_Issues`, `Source_Summary`, and run logs before using the report for replenishment escalation.
+- Use `--strict-freshness` when stale sales or inventory sources must block the run.
+
+## Context Dump for Review
+
+A context dump can be generated with:
 
 ```bash
 python scripts/dump_py_to_txt.py
 ```
 
-The dump is written to `context_dumps/` and excludes business data, run outputs, caches, logs, and binary Excel files.
+The dump is written to:
+
+```text
+context_dumps/
+```
+
+It is intended for review and excludes business data, run outputs, caches, logs, and binary Excel files. Do not include secrets, tokens, private keys, raw business files, or generated reports in any shared context dump.
